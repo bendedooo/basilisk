@@ -82,6 +82,11 @@ public:
     double darkCurrent{};    //!< Dark current intensity
     double saltPepper{};    //!< Stuck and Dark pixels probability
     double cosmicRays{};        //!< Random cosmic rays (number)
+    int noiseSeed{-1};          //!< Seed for the gaussian noise and cosmic rays. -1 (default) keeps the
+                                //!< original behaviour: gaussian noise from OpenCV's global generator
+                                //!< (same sequence every run) and cosmic rays seeded from the wall clock.
+                                //!< >= 0: both are drawn from this seed, so runs with different seeds get
+                                //!< independent noise and a run with the same seed repeats it exactly.
     double blurParam{};        //!< Blur over image in pixels
     Eigen::Vector3d hsv{Eigen::Vector3d::Zero()};    //!< (double) HSV color correction, H (-pi/pi) hue shift, S and V are percent multipliers
     Eigen::Vector3d bgrPercent{Eigen::Vector3d::Zero()}; //!< (int) BGR color correction values as percent
@@ -90,6 +95,7 @@ public:
 
 private:
     uint64_t localCurrentSimNanos{};
+    cv::RNG noiseRng;           //!< gaussian-noise generator, re-seeded from noiseSeed in Reset()
     void* pointImageOut{nullptr};      //!< void pointer for image memory passing
 };
 

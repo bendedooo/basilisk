@@ -7,6 +7,15 @@ branch moon-albedo-higher (280fd46).
 
 Put this file in examples/OpNavScenarios/scenariosOpNav/ and run:
     python run_flash_cases.py
+It asks two questions:
+  1. how many cases the Monte Carlo batch has (N) -> N random flashes are drawn
+     with SEED and saved to <RUN_NAME>_n<N>_s<SEED>/cases.json
+  2. which of them to run now: "all", one case ("3"), a list ("0,4,7") or a
+     range ("2-5"). Running a single case later with the same N reuses the same
+     flashes and the same folder, and the batch summary covers every case run so far.
+Each case also gets its own camera noise seed (see SEED_NOISE), so cases see
+independent noise and re-running a case repeats its noise exactly.
+Skip the questions with:  python run_flash_cases.py --n 10 --cases all
 
 Needs the Vizard build that reads the flash from a JSON file
 (vizard_flash_config.patch applied to PlanetController.cs, then rebuilt).
@@ -22,10 +31,11 @@ For each case this script:
      including each geolocation's distance from the true (injected) flash
 
 Re-summarize an existing batch without re-running it:
-    python run_flash_cases.py --summarize flash_runs_b01_4km
+    python run_flash_cases.py --summarize flash_runs_b01_4km_n10_s1
 
 Runs are sequential: every run uses Vizard on tcp://localhost:5556.
 """
+import argparse
 import csv
 import glob
 import json
@@ -39,7 +49,9 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUN_NAME = "flash_runs_b01_4km_g2_exp"   # same 10 flashes, gaussian = 2.0, exponential fade
+RUN_NAME = "flash_runs_b01_4km_g2_exp"   # gaussian = 2.0, exponential fade
+# Batch folder = <RUN_NAME>_n<N>_s<SEED>, set in main() once N is known, so
+# batches of different sizes never share (and overwrite) a folder.
 OUT_DIR = os.path.join(HERE, RUN_NAME)
 IMG_DIR = os.path.abspath(os.path.join(HERE, "..", "modelsOpNav", "img"))
 # Run Vizard headless ("-noDisplay"): it skips drawing its main window and
@@ -69,8 +81,13 @@ s.run(True)
 SCENARIO_CMD = [sys.executable, "-c", SCENARIO_CODE]
 VIZARD_PROCESS_NAME = "Vizard-AlbedoTest"  # used to clean up a stuck Vizard
 
-N_CASES = 1
-SEED = 1                     # same seed -> same 10 flashes
+N_CASES = 10                 # default answer to "how many cases?"
+SEED = 1                     # same N + same seed -> same flashes
+# Camera noise: each case gets its own seed (SEED * NOISE_SEED_STRIDE + case), passed
+# to the camera through BSK_CAMERA_NOISE_SEED. Needs the Basilisk build with
+# camera.noiseSeed. Set SEED_NOISE = False to go back to identical noise in every run.
+SEED_NOISE = True
+NOISE_SEED_STRIDE = 100000
 RUN_TIMEOUT = 60 * 60        # [s] per run, generous
 FRAME_WINDOW = (-0.5, 1.0)   # [s] frames kept around each flash onset
 
@@ -133,6 +150,8 @@ def make_cases(n, seed):
             "sigmaKm": SIGMA_KM,
             "textureWidth": TEXTURE_WIDTH,
         })
+        if SEED_NOISE:
+            cases[-1]["noiseSeed"] = seed * NOISE_SEED_STRIDE + i
     return cases
 
 
@@ -317,7 +336,8 @@ def summarize_case(i, flash, caseDir, status, minutes):
     lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
     t0 = flash["startTime"]
     tEnd = t0 + flash_duration(flash) + DETECT_WINDOW
-    row = {"case": i, "status": status, "t0_s": t0, "peak": flash["peakIntensity"],
+    row = {"case": i, "status": status, "noise_seed": flash.get("noiseSeed", ""),
+           "t0_s": t0, "peak": flash["peakIntensity"],
            "fade_s": flash["fadeTime"], "true_lat_deg": round(lat, 3),
            "true_lon_deg": round(lon, 3), "minutes": minutes}
     for name, times in read_detections(caseDir).items():
@@ -413,6 +433,7 @@ def write_results_table(summary, cases):
         rows.append({
             # ---- inputs
             "case": r["case"],
+            "noise_seed": c.get("noiseSeed", ""),
             "t0_s": c["startTime"],
             "peak": c["peakIntensity"],
             "duration_s": round(flash_duration(c), 3),
@@ -481,64 +502,185 @@ def summarize_existing():
     write_results_table(summary, cases)
 
 
-def main():
+def batch_dir(n, seed):
+    return os.path.join(HERE, f"{RUN_NAME}_n{n}_s{seed}")
+
+
+def ask(prompt, default):
+    """input() with a default; returns the default when there is no terminal."""
+    if not sys.stdin.isatty():
+        return default
+    ans = input(f"{prompt} [{default}]: ").strip()
+    return ans or default
+
+
+def parse_case_selection(text, n):
+    """'all' | '3' | '0,4,7' | '2-5' | '0,3-5,9'  ->  sorted list of case indices."""
+    text = text.strip().lower()
+    if text in ("all", "a", "*"):
+        return list(range(n))
+    picked = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            lo, hi = int(lo), int(hi)
+            if lo > hi:
+                lo, hi = hi, lo
+            picked.update(range(lo, hi + 1))
+        else:
+            picked.add(int(part))
+    bad = sorted(i for i in picked if not 0 <= i < n)
+    if bad:
+        raise ValueError(f"case(s) {bad} outside 0..{n - 1}")
+    if not picked:
+        raise ValueError("no cases selected")
+    return sorted(picked)
+
+
+def print_cases(cases):
+    print(f"\n{'case':>4}  {'t0_s':>7}  {'peak':>5}  {'dur_s':>6}  {'shape':>11}  "
+          f"{'lat':>6}  {'lon':>7}")
+    for i, c in enumerate(cases):
+        lat, lon = uv_to_latlon(c["centerU"], c["centerV"])
+        print(f"{i:>4}  {c['startTime']:>7.2f}  {c['peakIntensity']:>5.3f}  "
+              f"{flash_duration(c):>6.3f}  {c.get('fadeShape', 'linear'):>11}  "
+              f"{lat:>6.2f}  {lon:>7.2f}")
+
+
+def run_case(i, flash):
+    """Run one case; returns its summary row."""
+    caseDir = os.path.join(OUT_DIR, f"case_{i:02d}")
+    os.makedirs(caseDir, exist_ok=True)
+    cfgPath = os.path.join(caseDir, "flash_config.json")
+    with open(cfgPath, "w") as fh:
+        json.dump(flash, fh, indent=2)
+
+    lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
+    print(f"\n=== case {i:02d}: t0={flash['startTime']} s, peak={flash['peakIntensity']}, "
+          f"{flash.get('fadeShape', 'linear')} fade={flash_duration(flash):.3f} s, "
+          f"tau={flash.get('decayTau', '-')} s, lat={lat:.1f}, lon={lon:.1f}, "
+          f"noise seed={flash.get('noiseSeed', 'none')} ===", flush=True)
+
+    clear_images()
+    env = dict(os.environ, VIZ_FLASH_CONFIG=cfgPath, MPLBACKEND="Agg",
+               VIZ_NO_DISPLAY="1" if NO_DISPLAY else "0")
+    env.pop("BSK_CAMERA_NOISE_SEED", None)
+    if "noiseSeed" in flash:
+        env["BSK_CAMERA_NOISE_SEED"] = str(flash["noiseSeed"])
+    tRunStart = time.time()
+    status = "ok"
+    with open(os.path.join(caseDir, "run.log"), "w") as log:
+        try:
+            rc = subprocess.run(SCENARIO_CMD, cwd=HERE, env=env, stdout=log,
+                                stderr=subprocess.STDOUT, timeout=RUN_TIMEOUT).returncode
+            if rc != 0:
+                newCsv = os.path.join(HERE, "impact_flash_new.csv")
+                if os.path.exists(newCsv) and os.path.getmtime(newCsv) >= tRunStart:
+                    # Outputs were written; the crash happened afterwards
+                    # (e.g. while Python shut down).
+                    status = f"ok (exit {rc} after writing outputs)"
+                else:
+                    status = f"failed (exit {rc}), see run.log"
+        except subprocess.TimeoutExpired:
+            status = "timed out"
+    with open(os.path.join(caseDir, "run.log"), errors="replace") as log:
+        if "Noise is NOT seeded" in log.read():
+            status += " [noise NOT seeded: rebuild Basilisk]"
+    # Make sure no Vizard is left holding port 5556 for the next run
+    subprocess.run(["pkill", "-f", VIZARD_PROCESS_NAME], check=False)
+    time.sleep(2)
+
+    collect_outputs(caseDir, tRunStart, flash)
+    row = summarize_case(i, flash, caseDir, status,
+                         round((time.time() - tRunStart) / 60, 1))
+    print(f"case {i:02d}: {status}  {row}", flush=True)
+    return row
+
+
+def main(n=None, selection=None):
+    global OUT_DIR
+
+    # ---- 1. How many cases in the Monte Carlo batch?
+    while n is None:
+        try:
+            n = int(ask("How many cases in the Monte Carlo batch?", str(N_CASES)))
+            if n < 1:
+                raise ValueError
+        except ValueError:
+            print("  Enter a whole number of 1 or more.")
+            n = None
+    cases = make_cases(n, SEED)
+    OUT_DIR = batch_dir(n, SEED)
     os.makedirs(OUT_DIR, exist_ok=True)
-    cases = make_cases(N_CASES, SEED)
-    with open(os.path.join(OUT_DIR, "cases.json"), "w") as fh:
+
+    # Same N and seed should give the same flashes. If the settings at the top of
+    # this file changed since the folder was made, say so before mixing them.
+    casesPath = os.path.join(OUT_DIR, "cases.json")
+    if os.path.exists(casesPath):
+        with open(casesPath) as fh:
+            old = json.load(fh)
+        if old != cases:
+            print(f"\nWARNING: {casesPath} holds different flashes than the current settings")
+            print("(a setting at the top of this file changed since that batch was made).")
+            if ask("Overwrite it with the new flashes? Earlier case results may no longer match", "n").lower() not in ("y", "yes"):
+                print("Stopped. Change RUN_NAME or SEED to start a separate batch.")
+                return
+    with open(casesPath, "w") as fh:
         json.dump(cases, fh, indent=2)
 
+    print(f"\nBatch: {OUT_DIR}  ({n} cases, seed {SEED})")
+    print_cases(cases)
+
+    # ---- 2. Which cases to run now?
+    toRun = None
+    while toRun is None:
+        text = selection if selection is not None else ask(
+            f"\nWhich case(s) to run? 'all', one number, a list (0,4,7) or a range (2-5)", "all")
+        try:
+            toRun = parse_case_selection(text, n)
+        except ValueError as e:
+            if selection is not None:   # bad --cases value: nothing to re-ask
+                print(f"--cases {selection!r}: {e}.")
+                return
+            print(f"  {e}. Try again.")
+            toRun = None
+    print(f"Running case(s): {', '.join(str(i) for i in toRun)}")
+
+    # ---- 3. Run them
+    newRows = {i: run_case(i, cases[i]) for i in toRun}
+
+    # ---- 4. Summary over every case of this batch run so far (earlier runs keep
+    # their status and minutes from the previous summary.csv)
+    old = {}
+    oldPath = os.path.join(OUT_DIR, "summary.csv")
+    if os.path.exists(oldPath):
+        with open(oldPath, newline="") as fh:
+            old = {int(r["case"]): r for r in csv.DictReader(fh)}
     summary = []
     for i, flash in enumerate(cases):
-        caseDir = os.path.join(OUT_DIR, f"case_{i:02d}")
-        os.makedirs(caseDir, exist_ok=True)
-        cfgPath = os.path.join(caseDir, "flash_config.json")
-        with open(cfgPath, "w") as fh:
-            json.dump(flash, fh, indent=2)
-
-        lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
-        print(f"\n=== case {i:02d}: t0={flash['startTime']} s, peak={flash['peakIntensity']}, "
-              f"{flash.get('fadeShape', 'linear')} fade={flash_duration(flash):.3f} s, "
-              f"tau={flash.get('decayTau', '-')} s, lat={lat:.1f}, lon={lon:.1f} ===", flush=True)
-
-        clear_images()
-        env = dict(os.environ, VIZ_FLASH_CONFIG=cfgPath, MPLBACKEND="Agg",
-                   VIZ_NO_DISPLAY="1" if NO_DISPLAY else "0")
-        tRunStart = time.time()
-        status = "ok"
-        with open(os.path.join(caseDir, "run.log"), "w") as log:
-            try:
-                rc = subprocess.run(SCENARIO_CMD, cwd=HERE, env=env, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=RUN_TIMEOUT).returncode
-                if rc != 0:
-                    newCsv = os.path.join(HERE, "impact_flash_new.csv")
-                    if os.path.exists(newCsv) and os.path.getmtime(newCsv) >= tRunStart:
-                        # Outputs were written; the crash happened afterwards
-                        # (e.g. while Python shut down).
-                        status = f"ok (exit {rc} after writing outputs)"
-                    else:
-                        status = f"failed (exit {rc}), see run.log"
-            except subprocess.TimeoutExpired:
-                status = "timed out"
-        # Make sure no Vizard is left holding port 5556 for the next run
-        subprocess.run(["pkill", "-f", VIZARD_PROCESS_NAME], check=False)
-        time.sleep(2)
-
-        collect_outputs(caseDir, tRunStart, flash)
-        row = summarize_case(i, flash, caseDir, status,
-                             round((time.time() - tRunStart) / 60, 1))
-        summary.append(row)
-        print(f"case {i:02d}: {status}  {row}", flush=True)
-
+        if i in newRows:
+            summary.append(newRows[i])
+        elif os.path.isdir(os.path.join(OUT_DIR, f"case_{i:02d}")):
+            prev = old.get(i, {})
+            summary.append(summarize_case(i, flash, os.path.join(OUT_DIR, f"case_{i:02d}"),
+                                          prev.get("status", ""), prev.get("minutes", "")))
+    print(f"\nSummary covers {len(summary)} of {n} cases run so far in this batch.")
     write_summary(summary)
     write_results_table(summary, cases)
 
 
 if __name__ == "__main__":
-    # python run_flash_cases.py                         -> run the batch
-    # python run_flash_cases.py --summarize [RUN_NAME]  -> only rebuild summary.csv
-    if len(sys.argv) > 1 and sys.argv[1] == "--summarize":
-        if len(sys.argv) > 2:
-            OUT_DIR = os.path.join(HERE, sys.argv[2])
+    ap = argparse.ArgumentParser(description="Monte Carlo batch of lunar impact flash runs.")
+    ap.add_argument("--n", type=int, help="number of cases in the batch (skips the question)")
+    ap.add_argument("--cases", help="'all', '3', '0,4,7' or '2-5' (skips the question)")
+    ap.add_argument("--summarize", nargs="?", const="", metavar="BATCH_FOLDER",
+                    help="only rebuild summary.csv for an existing batch folder")
+    args = ap.parse_args()
+    if args.summarize is not None:
+        if args.summarize:
+            OUT_DIR = os.path.join(HERE, args.summarize)
         summarize_existing()
     else:
-        main()
+        main(args.n, args.cases)

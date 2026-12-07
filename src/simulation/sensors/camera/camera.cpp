@@ -59,6 +59,10 @@ Camera::~Camera()
  */
 void Camera::Reset(uint64_t currentSimNanos)
 {
+    /*! Re-seed the noise generator so every run with the same noiseSeed sees the same noise. */
+    if (this->noiseSeed >= 0) {
+        this->noiseRng = cv::RNG((uint64) this->noiseSeed);
+    }
 }
 
 /*!
@@ -142,8 +146,13 @@ void Camera::addGaussianNoise(const cv::Mat& mSrc, cv::Mat &mDst, double Mean, d
     cv::Mat mSrc_16SC;
     //CV_16SC3 means signed 16 bit shorts three channels
     cv::Mat mGaussian_noise = cv::Mat(mSrc.size(), CV_16SC3);
-    /*!  Generates random noise in a normal distribution.*/
-    randn(mGaussian_noise, cv::Scalar::all(Mean), cv::Scalar::all(StdDev));
+    /*!  Generates random noise in a normal distribution: from this camera's seeded generator when
+     * noiseSeed >= 0, otherwise from OpenCV's global generator (same sequence in every process).*/
+    if (this->noiseSeed >= 0) {
+        this->noiseRng.fill(mGaussian_noise, cv::RNG::NORMAL, cv::Scalar::all(Mean), cv::Scalar::all(StdDev));
+    } else {
+        randn(mGaussian_noise, cv::Scalar::all(Mean), cv::Scalar::all(StdDev));
+    }
 
     mSrc.convertTo(mSrc_16SC, CV_16SC3);
     /*!  Adds the noise layer to the image layer with a weighted add to prevent overflowing the pixels.*/
@@ -208,9 +217,13 @@ void Camera::addSaltPepper(const cv::Mat& mSrc, cv::Mat &mDst, float pa, float p
  *
  */
 void Camera::addCosmicRay(const cv::Mat& mSrc, cv::Mat &mDst, float probThreshhold, double randOffset, int maxSize){
-    /*! Uses the current sim time and the random offset to ensure a different ray every time.*/
+    /*! Uses the current sim time and the random offset to ensure a different ray every time.
+     * With noiseSeed >= 0 the seed replaces the wall clock, so the rays are reproducible.*/
     uint64 initValue = this->localCurrentSimNanos;
-    cv::RNG rng((uint64) (initValue + time(0) + randOffset));
+    uint64 runPart = (this->noiseSeed >= 0)
+        ? (uint64) this->noiseSeed * 0x9E3779B97F4A7C15ULL
+        : (uint64) time(0);
+    cv::RNG rng((uint64) (initValue + runPart + (uint64) randOffset));
 
     float prob = (float) (rng.uniform(0.0, 1.0));
     if (prob > probThreshhold) {

@@ -162,6 +162,13 @@ class BSKDynamicModels:
 
         # Noise parameters
         self.cameraMod.gaussian = 2.0   # ~1.3 gray levels after the 3x3 blur
+        # Noise seed: run_flash_cases.py gives each case its own seed through
+        # BSK_CAMERA_NOISE_SEED. Without it (-1) the noise is the same in every run.
+        if hasattr(self.cameraMod, "noiseSeed"):
+            self.cameraMod.noiseSeed = int(os.environ.get("BSK_CAMERA_NOISE_SEED", -1))
+        elif "BSK_CAMERA_NOISE_SEED" in os.environ:
+            print("WARNING: BSK_CAMERA_NOISE_SEED is set but this Basilisk build has no "
+                  "camera.noiseSeed; rebuild Basilisk. Noise is NOT seeded.")
         # self.cameraMod.darkCurrent = 0
         # self.cameraMod.saltPepper = 0.5
         # self.cameraMod.cosmicRays = 1
