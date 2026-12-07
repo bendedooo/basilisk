@@ -161,7 +161,7 @@ class BSKDynamicModels:
             )
 
         # Noise parameters
-        # self.cameraMod.gaussian = 2
+        self.cameraMod.gaussian = 2.0   # ~1.3 gray levels after the 3x3 blur
         # self.cameraMod.darkCurrent = 0
         # self.cameraMod.saltPepper = 0.5
         # self.cameraMod.cosmicRays = 1

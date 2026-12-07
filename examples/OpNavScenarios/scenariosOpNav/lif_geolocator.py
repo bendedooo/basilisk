@@ -312,6 +312,39 @@ def _great_circle_km(a, b):
     return float(R_MOON_KM * np.arccos(np.clip(a @ b, -1.0, 1.0)))
 
 
+def _true_flash_lat_lon():
+    """Where Vizard draws the flash, as (lat, lon, source). Reads the same JSON as
+    Vizard's PlanetController; the texture is equirectangular (u=0.5 -> 0 deg lon,
+    v=0.5 -> equator), the same conversion run_flash_cases.py uses."""
+    import json, os
+    u, v, src = 0.90, 0.80, "Vizard default spot"
+    path = os.environ.get("VIZ_FLASH_CONFIG") or os.path.expanduser(
+        "~/Projects/vizard/opnav_assets/flash_config.json")
+    if os.path.isfile(path):
+        try:
+            cfg = json.load(open(path))
+            u, v = float(cfg.get("centerU", u)), float(cfg.get("centerV", v))
+            src = path
+        except (ValueError, OSError):
+            src = f"Vizard default spot (could not read {path})"
+    return (v - 0.5) * 180.0, (u - 0.5) * 360.0, src
+
+
+def _surface_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance on the Moon between two lat/lon points [km]."""
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dlat, dlon = p2 - p1, np.radians(lon2 - lon1)
+    a = np.sin(dlat / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dlon / 2) ** 2
+    return float(2 * R_MOON_KM * np.arcsin(np.sqrt(min(1.0, a))))
+
+
+def _offset_km(lat, lon, latT, lonT):
+    """North and east offset of (lat, lon) from the truth (latT, lonT) [km]."""
+    dN = np.radians(lat - latT) * R_MOON_KM
+    dE = np.radians((lon - lonT + 180.0) % 360.0 - 180.0) * R_MOON_KM * np.cos(np.radians(latT))
+    return float(dN), float(dE)
+
+
 try:
     from Basilisk.architecture import sysModel, messaging
     _SysModel = sysModel.SysModel
@@ -329,10 +362,11 @@ class LifGeolocator(_SysModel):
       moonCircleInMsg   OpNavCirclesMsg      FSW opnavCirclesMsg (Hough circle of the Moon)
       cameraConfigInMsg CameraConfigMsg      cameraMod.cameraConfigOutMsg
       attNavInMsg       NavAttMsg            SimpleNavObject.attOutMsg     (method B attitude)
-      scTruthInMsg      SCStatesMsg          scObject.scStateOutMsg        (method A, truth)
+      scTruthInMsg      SCStatesMsg          scObject.scStateOutMsg        (true range, for range_err_km)
       moonStateInMsg    SpicePlanetStateMsg  spiceObject.planetStateOutMsgs[moon]
 
     Output: one printed line per flash, self.rows (list of dicts) and write_csv(path).
+    Method B is compared with the true flash location (true_lat_deg/true_lon_deg).
 
     Settings:
       maxDiskAge_s    oldest Moon circle method B will use [s] (Hough runs every 0.5 s)
@@ -354,10 +388,21 @@ class LifGeolocator(_SysModel):
         self.verbose = True
         self.rows = []
         self._lastFlashTime = None
+        # True flash location [deg]. None = read the flash config Vizard uses
+        # ($VIZ_FLASH_CONFIG, else ~/Projects/vizard/opnav_assets/flash_config.json,
+        # else Vizard's default spot UV (0.90, 0.80)). Set both to override.
+        self.true_lat_deg = None
+        self.true_lon_deg = None
 
     def Reset(self, CurrentSimNanos):
         self.rows = []
         self._lastFlashTime = None
+        if self.true_lat_deg is None or self.true_lon_deg is None:
+            self.true_lat_deg, self.true_lon_deg, src = _true_flash_lat_lon()
+        else:
+            src = "set in scenario"
+        if self.verbose:
+            print(f"LIF truth: flash at ({self.true_lat_deg:+.2f}, {self.true_lon_deg:+.2f}) deg [{src}]")
 
     def UpdateState(self, CurrentSimNanos):
         # ---- 1. a new, valid flash detection? ----------------------------------
@@ -395,18 +440,17 @@ class LifGeolocator(_SysModel):
             row = dict(time_s=flash.timeTag * 1e-9, candidate=k, u_px=u, v_px=v,
                        image_age_s=dt_image, disk_age_s=disk_age, range_true_km=r_true_km)
 
-            A = method_a(u, v, cam, truth.r_BN_N, truth.sigma_BN, sigma_CB, pfix,
-                         self.dem_height_km)
-            if A is not None:
-                row.update(A_lat_deg=A[0], A_lon_deg=A[1], A_h_km=A[2])
-            else:
-                row["A_status"] = "miss"
+            row.update(true_lat_deg=self.true_lat_deg, true_lon_deg=self.true_lon_deg)
 
             B = None
             if disk is not None:
                 B = method_b(u, v, cam, disk, sigma_BN_nav, sigma_CB, pfix, self.dem_height_km)
                 if B is not None:
+                    dN, dE = _offset_km(B["lat"], B["lon"], self.true_lat_deg, self.true_lon_deg)
                     row.update(B_lat_deg=B["lat"], B_lon_deg=B["lon"], B_h_km=B["h"],
+                               B_err_km=_surface_km(B["lat"], B["lon"],
+                                                    self.true_lat_deg, self.true_lon_deg),
+                               B_dN_km=dN, B_dE_km=dE,
                                B_lat_rel_deg=B["lat_rel"], B_lon_rel_deg=B["lon_rel"],
                                B_range_km=B["rho_km"], range_err_km=B["rho_km"] - r_true_km)
                 else:
@@ -414,8 +458,6 @@ class LifGeolocator(_SysModel):
             else:
                 row["B_status"] = "no recent Moon disk"
 
-            if A is not None and B is not None:
-                row["B_minus_A_km"] = _great_circle_km(B["X_P"], A[3])
             self.rows.append(row)
             if self.verbose:
                 print(self._format(row))
@@ -428,9 +470,10 @@ class LifGeolocator(_SysModel):
                         f"h {r[f'{p}_h_km']:.2f} km)")
             return r.get(f"{p}_status", "-")
         msg = (f"LIF t={r['time_s']:8.2f} s #{r['candidate']} px=({r['u_px']:6.1f},{r['v_px']:6.1f})"
-               f"  B: {fmt('B')}  A(truth): {fmt('A')}")
-        if "B_minus_A_km" in r:
-            msg += f"  B-A={r['B_minus_A_km']:.1f} km  range err={r['range_err_km']:+.0f} km"
+               f"  B: {fmt('B')}  truth: ({r['true_lat_deg']:+7.2f}, {r['true_lon_deg']:+8.2f})")
+        if "B_err_km" in r:
+            msg += (f"  err={r['B_err_km']:.1f} km (N {r['B_dN_km']:+.1f}, E {r['B_dE_km']:+.1f})"
+                    f"  range err={r['range_err_km']:+.0f} km")
         return msg
 
     def write_csv(self, path):

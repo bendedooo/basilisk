@@ -79,6 +79,8 @@ ImpactFlashDetection::ImpactFlashDetection()
     this->warmupCounter = 0;
     this->backgroundFreezeUntilNanos = 0;
     this->candidateActive = false;
+    this->candidateFrames = 0;
+    this->minFlashFrames = 2;
     this->lastImageTimeTag = 0;
     this->haveLastImage = false;
 
@@ -96,6 +98,7 @@ void ImpactFlashDetection::Reset(uint64_t CurrentSimNanos)
     this->warmupCounter = 0;
     this->backgroundFreezeUntilNanos = 0;
     this->candidateActive = false;
+    this->candidateFrames = 0;
     this->lastImageTimeTag = 0;
     this->haveLastImage = false;
 
@@ -524,17 +527,28 @@ for (int label = 1; label < componentCount; label++) {
 // ------------------------------------------------------------
 // 12. Temporarily freeze background after candidate detection
 // ------------------------------------------------------------
-
 bool candidateDetected = !candidates.empty();
-
-// Start the freeze only when a candidate first appears.
+// Provisional freeze: freeze as soon as a candidate first appears (it may be a
+// flash, and alpha would blend it into the background), keep the freeze only if
+// the candidate is confirmed (seen for minFlashFrames consecutive frames).
 // Do not extend it on every consecutive detection.
-if (candidateDetected && !this->candidateActive) {
-    this->backgroundFreezeUntilNanos =
-        CurrentSimNanos + 198000000ULL;
+if (candidateDetected) {
+    if (!this->candidateActive) {
+        // first frame of a new candidate: freeze provisionally
+        this->backgroundFreezeUntilNanos =
+            CurrentSimNanos + 198000000ULL;
+        this->candidateFrames = 0;
+    }
+    this->candidateFrames++;
+} else if (this->candidateActive &&
+           this->candidateFrames < this->minFlashFrames) {
+    // candidate vanished before it was confirmed: not a flash,
+    // end the freeze now so this clean frame updates the background
+    this->backgroundFreezeUntilNanos = CurrentSimNanos;
 }
 
 this->candidateActive = candidateDetected;
+
 
 // Resume normal background updating after the freeze.
 if (CurrentSimNanos >= this->backgroundFreezeUntilNanos) {

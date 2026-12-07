@@ -49,6 +49,7 @@ public:
     double discFraction;         //!< [-] disc = background > fraction * 99.5th percentile
     double highThresholdRatio; //!< [-] High threshold multiplier
     double lowThresholdRatio; //!< [-] Low threshold multiplier
+    int32_t minFlashFrames;       //!< [frames] a candidate must persist this many frames to be confirmed
 
 
 
@@ -63,6 +64,7 @@ private:
     int32_t warmupCounter;          //!< Number of background initialization frames
     uint64_t backgroundFreezeUntilNanos;
     bool candidateActive;
+    int32_t candidateFrames;      //!< consecutive frames the current candidate has been seen
 };
 
 #endif

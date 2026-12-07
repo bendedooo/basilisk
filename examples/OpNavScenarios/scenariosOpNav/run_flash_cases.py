@@ -1,0 +1,544 @@
+"""
+Run scenario_OpNavAttOD N times, each with a different lunar impact flash.
+
+Written against branch deniz-spk-orbit-test (773e7a3: 30 fps camera,
+impactFlashDetection + live LIF geolocation, run ends at 5 min) and Vizard
+branch moon-albedo-higher (280fd46).
+
+Put this file in examples/OpNavScenarios/scenariosOpNav/ and run:
+    python run_flash_cases.py
+
+Needs the Vizard build that reads the flash from a JSON file
+(vizard_flash_config.patch applied to PlanetController.cs, then rebuilt).
+
+For each case this script:
+  1. writes the flash settings to flash_runs/case_XX/flash_config.json
+  2. points Vizard at it through the VIZ_FLASH_CONFIG environment variable
+     (the scenario launches Vizard, and Vizard inherits the variable)
+  3. runs the scenario in a fresh Python process (run(True), plots off-screen)
+  4. copies the detector CSVs, the log, and the camera frames around the
+     flash into the case folder
+  5. prints a detection summary at the end (also saved as summary.csv),
+     including each geolocation's distance from the true (injected) flash
+
+Re-summarize an existing batch without re-running it:
+    python run_flash_cases.py --summarize flash_runs_b01_4km
+
+Runs are sequential: every run uses Vizard on tcp://localhost:5556.
+"""
+import csv
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN_NAME = "flash_runs_b01_4km_g2_exp"   # same 10 flashes, gaussian = 2.0, exponential fade
+OUT_DIR = os.path.join(HERE, RUN_NAME)
+IMG_DIR = os.path.abspath(os.path.join(HERE, "..", "modelsOpNav", "img"))
+# Run Vizard headless ("-noDisplay"): it skips drawing its main window and
+# only renders the camera images Basilisk asks for. Set False to watch the runs.
+NO_DISPLAY = True
+
+# run(True): end_scenario() only calls pull_outputs(), which writes the
+# detector CSVs, when showPlots is True. MPLBACKEND=Agg (set below) keeps
+# plt.show() from opening windows and blocking the batch.
+# With VIZ_NO_DISPLAY=1, run_vizard() is swapped for one that sets
+# vizInterface.noDisplay and launches Vizard with "-noDisplay", so the
+# scenario file itself does not need editing.
+SCENARIO_CODE = """
+import os
+import scenario_OpNavAttOD as s
+if os.environ.get("VIZ_NO_DISPLAY") == "1":
+    _origRunVizard = s.BSKScenario.run_vizard
+    def _runVizardNoDisplay(self, mode):
+        viz = self.masterSim.get_DynModel().vizInterface
+        viz.noDisplay = True
+        viz.liveStream = False
+        print("run_flash_cases: launching Vizard with -noDisplay")
+        _origRunVizard(self, "-noDisplay")
+    s.BSKScenario.run_vizard = _runVizardNoDisplay
+s.run(True)
+"""
+SCENARIO_CMD = [sys.executable, "-c", SCENARIO_CODE]
+VIZARD_PROCESS_NAME = "Vizard-AlbedoTest"  # used to clean up a stuck Vizard
+
+N_CASES = 1
+SEED = 1                     # same seed -> same 10 flashes
+RUN_TIMEOUT = 60 * 60        # [s] per run, generous
+FRAME_WINDOW = (-0.5, 1.0)   # [s] frames kept around each flash onset
+
+# Flash detection mode (OpNavAttOD) starts at 180 s and run() stops at 5 min = 300 s.
+# Leave margin for the detector warm-up frames and the end of the run.
+T_START_RANGE = (190.0, 290.0)   # [s]
+DETECT_WINDOW = 1.0              # [s] after the flash ends that still counts as a hit
+
+# ---- Flash validation (add more checks to VALIDATION_CHECKS further down)
+FRAME_DT = 1.0 / 30.0      # [s] camera frame interval (30 fps)
+MIN_FRAMES = 2             # a flash must be detected in at least this many frames
+EVENT_GAP_FRAMES = 1.5     # detections closer than this many frame intervals are one event
+EVENT_MAX_PX = 5.0         # ... and within this many pixels of the previous detection
+
+# Nominal spot (the one you know the camera sees): UV (0.90, 0.80) ~ 144 E, 54 N.
+NOMINAL_UV = (0.90, 0.80)
+UV_JITTER = 0.02                 # +/- in texture units (~7 deg lon, ~4 deg lat)
+
+PEAK_RANGE = (0.0, 1.0)          # peak emission multiplier, drawn uniformly
+# Spot size. Needs the Vizard build with vizard_flash_size.patch.
+# Camera: 10 deg FOV over 1024 px = 0.17 mrad/px -> ~6.8 km/px at 40,000 km.
+# A real flash is unresolved (blurred only by the optics, ~1-2 px), so a
+# Gaussian of sigma ~4 km (~0.6 px, FWHM ~1.4 px) is about right.
+SIGMA_KM = 4.0
+# Emission texture width (height = width/2). 4096 -> texels ~1.6 km (E-W at
+# 54 N) x 2.7 km (N-S), small enough to draw a 4 km spot smoothly.
+TEXTURE_WIDTH = 4096
+# Used only if SIGMA_KM <= 0: width in UV units (original spot, ~16 x 10 km).
+SIGMA_U = 0.0015
+SIGMA_V = 0.0030
+# Flash fade shape. "exponential" needs the Vizard exponential-flash build.
+FADE_SHAPE = "exponential"   # "linear" or "exponential"
+DECAY_CUTOFF_TAUS = 5.0      # exponential: Vizard switches the flash off after this many tau
+
+
+def make_cases(n, seed):
+    """Random flashes around the nominal one. Edit freely, or hand-write the list."""
+    rng = np.random.default_rng(seed)
+    # Stratified uniform brightness: one draw in each 1/n slice of PEAK_RANGE,
+    # shuffled, so 10 cases cover the whole range evenly instead of clustering.
+    lo, hi = PEAK_RANGE
+    peaks = lo + (hi - lo) * (np.arange(n) + rng.uniform(size=n)) / n
+    rng.shuffle(peaks)
+    cases = []
+    for i in range(n):
+        t0 = round(float(rng.uniform(*T_START_RANGE)), 2)
+        fade = round(float(rng.uniform(0.1, 0.4)), 3)
+        cases.append({
+            "startTime": t0,
+            "riseTime": 0.01,
+            "fadeTime": fade,
+            "fadeShape": FADE_SHAPE,
+            "decayTau": round(fade / DECAY_CUTOFF_TAUS, 4),
+            "decayCutoffTaus": DECAY_CUTOFF_TAUS,
+            "peakIntensity": round(float(peaks[i]), 3),
+            "centerU": round(NOMINAL_UV[0] + float(rng.uniform(-UV_JITTER, UV_JITTER)), 4),
+            "centerV": round(NOMINAL_UV[1] + float(rng.uniform(-UV_JITTER, UV_JITTER)), 4),
+            "sigmaU": SIGMA_U,
+            "sigmaV": SIGMA_V,
+            "sigmaKm": SIGMA_KM,
+            "textureWidth": TEXTURE_WIDTH,
+        })
+    return cases
+
+
+def uv_to_latlon(u, v):
+    """Equirectangular Moon texture: u=0.5 -> 0 deg lon, v=0.5 -> equator."""
+    return (v - 0.5) * 180.0, (u - 0.5) * 360.0
+
+def flash_duration(flash):
+    """How long Vizard draws the flash [s]: rise + fade.
+    Exponential fade lasts decayCutoffTaus * decayTau (same rule as PlanetController.cs).
+    Old cases.json files have no fadeShape, so they count as linear."""
+    if (flash.get("fadeShape", "linear").lower() == "exponential"
+            and flash.get("decayTau", 0) > 0):
+        fade = flash.get("decayCutoffTaus", DECAY_CUTOFF_TAUS) * flash["decayTau"]
+    else:
+        fade = flash["fadeTime"]
+    return flash["riseTime"] + fade
+
+
+def clear_images():
+    if os.path.isdir(IMG_DIR):
+        for f in glob.glob(os.path.join(IMG_DIR, "cameraImages*")):
+            os.remove(f)
+
+
+def frame_time(path):
+    m = re.search(r"cameraImages(\d+(?:\.\d+)?)", os.path.basename(path))
+    return float(m.group(1)) if m else None
+
+
+def collect_outputs(caseDir, tRunStart, flash):
+    # Detector CSVs written during this run
+    for f in glob.glob(os.path.join(HERE, "*.csv")):
+        if os.path.getmtime(f) >= tRunStart:
+            shutil.copy2(f, caseDir)
+    # Camera frames around the flash
+    t0 = flash["startTime"]
+    frameDir = os.path.join(caseDir, "frames")
+    os.makedirs(frameDir, exist_ok=True)
+    for f in glob.glob(os.path.join(IMG_DIR, "cameraImages*")):
+        t = frame_time(f)
+        if t is not None and t0 + FRAME_WINDOW[0] <= t <= t0 + FRAME_WINDOW[1]:
+            shutil.copy2(f, frameDir)
+
+
+DETECTOR_CSVS = ["impact_flash_new.csv", "impact_flash_baseline.csv"]
+GEOLOC_CSV = "impact_flash_locations.csv"
+
+
+def read_detections(caseDir):
+    """{detector csv: [times of valid detections]} from export_detector_results().
+
+    Those files have one row per frame: time_s,valid,x,y,radius (written by
+    np.savetxt, so valid is "1.0e+00"-style text).
+    """
+    out = {}
+    for name in DETECTOR_CSVS:
+        f = os.path.join(caseDir, name)
+        if not os.path.exists(f):
+            continue
+        times = []
+        with open(f, newline="") as fh:
+            for row in csv.DictReader(fh):
+                try:
+                    if float(row["valid"]) > 0.5:
+                        times.append(float(row["time_s"]))
+                except (KeyError, TypeError, ValueError):
+                    pass
+        out[name] = times
+    return out
+
+def read_detection_rows(caseDir, name):
+    """Valid detector rows as a list of (time_s, x_px, y_px)."""
+    f = os.path.join(caseDir, name)
+    rows = []
+    if not os.path.exists(f):
+        return rows
+    with open(f, newline="") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                if float(row["valid"]) > 0.5:
+                    rows.append((float(row["time_s"]), float(row["x"]), float(row["y"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+    return rows
+
+
+def group_events(rows):
+    """Join per-frame detections into flash events: a detection joins the current
+    event if it is within EVENT_GAP_FRAMES frames and EVENT_MAX_PX pixels of the
+    event's last detection."""
+    events = []
+    for t, x, y in sorted(rows):
+        if events:
+            lastT, lastX, lastY = events[-1][-1]
+            if (t - lastT <= EVENT_GAP_FRAMES * FRAME_DT
+                    and np.hypot(x - lastX, y - lastY) <= EVENT_MAX_PX):
+                events[-1].append((t, x, y))
+                continue
+        events.append([(t, x, y)])
+    return events
+
+
+# ---- Validation checks. Each takes an event (list of (t, x, y)) and returns
+# ---- (passed, reason it failed). To add a rule: write a function, add it to the list.
+def check_min_frames(event):
+    """A real flash is seen in at least MIN_FRAMES frames; a one-frame blip is noise."""
+    n = len(event)
+    return n >= MIN_FRAMES, f"only {n} frame(s), need {MIN_FRAMES}"
+
+
+VALIDATION_CHECKS = [check_min_frames]
+
+
+def validate_event(event):
+    """(validated, [reasons it failed])"""
+    reasons = [msg for ok, msg in (check(event) for check in VALIDATION_CHECKS) if not ok]
+    return not reasons, reasons
+
+R_MOON_KM = 1737.4  # same sphere as lif_geolocator.py and the Vizard sigmaKm conversion
+
+
+def surface_distance_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance on the R_MOON_KM sphere [km]."""
+    p1, l1, p2, l2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin((l2 - l1) / 2) ** 2)
+    return float(2 * R_MOON_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0))))
+
+
+def read_geolocation(caseDir, flash, t0, tEnd):
+    """Compare the LIF geolocation rows inside the flash window with the true
+    (injected) flash centre.
+
+    Truth = the centre we told Vizard to draw (centerU, centerV) as lat/lon.
+    B_err_true = method B vs truth: the end-to-end error of the pipeline.
+    A_err_true = method A vs truth: what is left when the geometry is perfect,
+                 i.e. the error from the detected pixel (centroid + pixel size).
+    """
+    f = os.path.join(caseDir, GEOLOC_CSV)
+    if not os.path.exists(f):
+        return {}
+    latT, lonT = uv_to_latlon(flash["centerU"], flash["centerV"])
+    first, bErr, aErr = None, [], []
+    with open(f, newline="") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                t = float(row["time_s"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (t0 <= t <= tEnd):
+                continue
+            try:
+                eB = surface_distance_km(float(row["B_lat_deg"]), float(row["B_lon_deg"]), latT, lonT)
+            except (KeyError, TypeError, ValueError):
+                eB = None   # method B gave no answer (e.g. no recent Moon disk)
+            try:
+                eA = surface_distance_km(float(row["A_lat_deg"]), float(row["A_lon_deg"]), latT, lonT)
+            except (KeyError, TypeError, ValueError):
+                eA = None
+            if eB is not None:
+                bErr.append(eB)
+            if eA is not None:
+                aErr.append(eA)
+            if first is None:
+                first = {"t_s": round(t, 3), "B_lat_deg": row.get("B_lat_deg", ""),
+                         "B_lon_deg": row.get("B_lon_deg", ""),
+                         "A_lat_deg": row.get("A_lat_deg", ""),
+                         "A_lon_deg": row.get("A_lon_deg", ""),
+                         "B_err_true_km": round(eB, 2) if eB is not None else "",
+                         "A_err_true_km": round(eA, 2) if eA is not None else "",
+                         "range_err_km": row.get("range_err_km", "")}
+    if first is None:
+        return {}
+    first["n_rows"] = len(bErr)
+    first["B_err_true_median_km"] = round(float(np.median(bErr)), 2) if bErr else ""
+    first["A_err_true_median_km"] = round(float(np.median(aErr)), 2) if aErr else ""
+    return first
+
+
+def summarize_case(i, flash, caseDir, status, minutes):
+    lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
+    t0 = flash["startTime"]
+    tEnd = t0 + flash_duration(flash) + DETECT_WINDOW
+    row = {"case": i, "status": status, "t0_s": t0, "peak": flash["peakIntensity"],
+           "fade_s": flash["fadeTime"], "true_lat_deg": round(lat, 3),
+           "true_lon_deg": round(lon, 3), "minutes": minutes}
+    for name, times in read_detections(caseDir).items():
+        hits = [t for t in times if t0 <= t <= tEnd]
+        key = os.path.splitext(name)[0]
+        row[f"{key}_hit"] = bool(hits)
+        row[f"{key}_t_first"] = round(min(hits), 3) if hits else ""
+        row[f"{key}_false_alarms"] = len(times) - len(hits)
+        row[f"{key}_n_frames"] = len(hits)
+    for name in DETECTOR_CSVS:
+        if not os.path.exists(os.path.join(caseDir, name)):
+            continue
+        key = os.path.splitext(name)[0]
+        hit, fa, why = False, 0, []
+        for ev in group_events(read_detection_rows(caseDir, name)):
+            ok, reasons = validate_event(ev)
+            inWindow = ev[0][0] <= tEnd and ev[-1][0] >= t0
+            if not ok:
+                why.append(f"t={ev[0][0]:.3f}: " + "; ".join(reasons))
+            elif inWindow:
+                hit = True
+            else:
+                fa += 1
+        row[f"{key}_hit_validated"] = hit
+        row[f"{key}_false_alarms_validated"] = fa
+        row[f"{key}_rejected_events"] = len(why)
+        row[f"{key}_rejected_why"] = " | ".join(why)
+    for k, v in read_geolocation(caseDir, flash, t0, tEnd).items():
+        row[f"geo_{k}"] = v
+    return row
+
+
+def write_summary(summary):
+    keys = []
+    for r in summary:  # keep column order: case info first, then results
+        keys += [k for k in r if k not in keys]
+    with open(os.path.join(OUT_DIR, "summary.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=keys)
+        w.writeheader()
+        w.writerows(summary)
+
+    print("\n=== SUMMARY ===")
+    for name in [k[:-4] for k in keys if k.endswith("_hit")]:
+        nHit = sum(bool(r.get(f"{name}_hit")) for r in summary)
+        nFA = sum(int(r.get(f"{name}_false_alarms") or 0) for r in summary)
+        print(f"{name}: detected {nHit}/{len(summary)} flashes, {nFA} detections outside flash windows")
+        if f"{name}_hit_validated" in keys:
+            nV = sum(bool(r.get(f"{name}_hit_validated")) for r in summary)
+            nFAv = sum(int(r.get(f"{name}_false_alarms_validated") or 0) for r in summary)
+            print(f"  validated (>= {MIN_FRAMES} frames): {nV}/{len(summary)} flashes, "
+                  f"{nFAv} false alarms")
+    bErr = [r["geo_B_err_true_median_km"] for r in summary if r.get("geo_B_err_true_median_km") != "" and "geo_B_err_true_median_km" in r]
+    aErr = [r["geo_A_err_true_median_km"] for r in summary if r.get("geo_A_err_true_median_km") != "" and "geo_A_err_true_median_km" in r]
+    if bErr:
+        print(f"Method B vs true flash position: median {np.median(bErr):.1f} km, "
+              f"max {np.max(bErr):.1f} km over {len(bErr)} located flashes")
+    if aErr:
+        print(f"Method A vs true flash position: median {np.median(aErr):.1f} km, "
+              f"max {np.max(aErr):.1f} km (pixel/centroid error only)")
+    print(f"Details: {os.path.join(OUT_DIR, 'summary.csv')}")
+
+
+KM_PER_PX = 40000.0 * np.deg2rad(10.0) / 1024   # ~6.8 km/px at 40,000 km, 10 deg / 1024 px
+
+
+def _offset_km(lat, lon, latT, lonT):
+    """Signed (north, east) offset of (lat, lon) from the truth [km], or None."""
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    dN = np.radians(lat - latT) * R_MOON_KM
+    dLon = (lon - lonT + 180.0) % 360.0 - 180.0
+    dE = np.radians(dLon) * R_MOON_KM * np.cos(np.radians(latT))
+    return float(dN), float(dE)
+
+
+def write_results_table(summary, cases):
+    """One row per case: the flash we injected (inputs) next to what came out (results).
+
+    Saved as results_table.csv in the batch folder and printed as a table.
+    """
+    det = "impact_flash_new"
+    rows = []
+    for r in summary:
+        c = cases[r["case"]]
+        latT, lonT = r["true_lat_deg"], r["true_lon_deg"]
+        hit = r.get(f"{det}_hit")
+        tFirst = r.get(f"{det}_t_first", "")
+        a = _offset_km(r.get("geo_A_lat_deg"), r.get("geo_A_lon_deg"), latT, lonT)
+        b = _offset_km(r.get("geo_B_lat_deg"), r.get("geo_B_lon_deg"), latT, lonT)
+        f2 = lambda x: "" if x is None or x == "" else round(float(x), 1)
+        rows.append({
+            # ---- inputs
+            "case": r["case"],
+            "t0_s": c["startTime"],
+            "peak": c["peakIntensity"],
+            "duration_s": round(flash_duration(c), 3),
+            "shape": c.get("fadeShape", "linear"),
+            "tau_s": c.get("decayTau", ""),
+            "sigma_km": c.get("sigmaKm", ""),
+            "true_lat_deg": round(latT, 2),
+            "true_lon_deg": round(lonT, 2),
+            # ---- results
+            "detected": "yes" if hit else "no",
+            "delay_ms": round((float(tFirst) - c["startTime"]) * 1000) if tFirst != "" else "",
+            "frames": r.get(f"{det}_n_frames", ""),
+            "false_alarms": r.get(f"{det}_false_alarms", ""),
+            "validated": "yes" if r.get(f"{det}_hit_validated") else "no",
+            "false_alarms_validated": r.get(f"{det}_false_alarms_validated", ""),
+            "rejected": r.get(f"{det}_rejected_events", ""),
+            "A_err_km": f2(r.get("geo_A_err_true_km")),
+            "A_dN_km": f2(a[0]) if a else "",
+            "A_dE_km": f2(a[1]) if a else "",
+            "A_err_px": round(float(r["geo_A_err_true_km"]) / KM_PER_PX, 2)
+                        if r.get("geo_A_err_true_km", "") != "" else "",
+            "B_err_km": f2(r.get("geo_B_err_true_km")),
+            "B_dN_km": f2(b[0]) if b else "",
+            "B_dE_km": f2(b[1]) if b else "",
+            "B_err_median_km": f2(r.get("geo_B_err_true_median_km")),
+            "range_err_km": f2(r.get("geo_range_err_km")),
+        })
+    path = os.path.join(OUT_DIR, "results_table.csv")
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+    cols = list(rows[0])
+    widths = {k: max(len(k), *(len(str(rw[k])) for rw in rows)) for k in cols}
+    nIn = cols.index("detected")
+    line = lambda vals: "  ".join(str(v).rjust(widths[k]) for k, v in zip(cols, vals))
+    print("\n=== INPUTS vs RESULTS ===")
+    head = line(cols)
+    split = len(line(cols[:nIn]))
+    print(" " * 0 + "INPUTS".ljust(split) + "  | RESULTS (first detection frame; errors vs true flash position)")
+    print(head)
+    print("-" * len(head))
+    for rw in rows:
+        print(line([rw[k] for k in cols]))
+    print(f"Saved: {path}")
+
+
+def summarize_existing():
+    """Rebuild summary.csv for an existing batch without re-running anything."""
+    with open(os.path.join(OUT_DIR, "cases.json")) as fh:
+        cases = json.load(fh)
+    old = {}
+    oldPath = os.path.join(OUT_DIR, "summary.csv")
+    if os.path.exists(oldPath):
+        with open(oldPath, newline="") as fh:
+            old = {int(r["case"]): r for r in csv.DictReader(fh)}
+    summary = []
+    for i, flash in enumerate(cases):
+        caseDir = os.path.join(OUT_DIR, f"case_{i:02d}")
+        if not os.path.isdir(caseDir):
+            continue
+        prev = old.get(i, {})
+        summary.append(summarize_case(i, flash, caseDir, prev.get("status", ""), prev.get("minutes", "")))
+    write_summary(summary)
+    write_results_table(summary, cases)
+
+
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    cases = make_cases(N_CASES, SEED)
+    with open(os.path.join(OUT_DIR, "cases.json"), "w") as fh:
+        json.dump(cases, fh, indent=2)
+
+    summary = []
+    for i, flash in enumerate(cases):
+        caseDir = os.path.join(OUT_DIR, f"case_{i:02d}")
+        os.makedirs(caseDir, exist_ok=True)
+        cfgPath = os.path.join(caseDir, "flash_config.json")
+        with open(cfgPath, "w") as fh:
+            json.dump(flash, fh, indent=2)
+
+        lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
+        print(f"\n=== case {i:02d}: t0={flash['startTime']} s, peak={flash['peakIntensity']}, "
+              f"{flash.get('fadeShape', 'linear')} fade={flash_duration(flash):.3f} s, "
+              f"tau={flash.get('decayTau', '-')} s, lat={lat:.1f}, lon={lon:.1f} ===", flush=True)
+
+        clear_images()
+        env = dict(os.environ, VIZ_FLASH_CONFIG=cfgPath, MPLBACKEND="Agg",
+                   VIZ_NO_DISPLAY="1" if NO_DISPLAY else "0")
+        tRunStart = time.time()
+        status = "ok"
+        with open(os.path.join(caseDir, "run.log"), "w") as log:
+            try:
+                rc = subprocess.run(SCENARIO_CMD, cwd=HERE, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=RUN_TIMEOUT).returncode
+                if rc != 0:
+                    newCsv = os.path.join(HERE, "impact_flash_new.csv")
+                    if os.path.exists(newCsv) and os.path.getmtime(newCsv) >= tRunStart:
+                        # Outputs were written; the crash happened afterwards
+                        # (e.g. while Python shut down).
+                        status = f"ok (exit {rc} after writing outputs)"
+                    else:
+                        status = f"failed (exit {rc}), see run.log"
+            except subprocess.TimeoutExpired:
+                status = "timed out"
+        # Make sure no Vizard is left holding port 5556 for the next run
+        subprocess.run(["pkill", "-f", VIZARD_PROCESS_NAME], check=False)
+        time.sleep(2)
+
+        collect_outputs(caseDir, tRunStart, flash)
+        row = summarize_case(i, flash, caseDir, status,
+                             round((time.time() - tRunStart) / 60, 1))
+        summary.append(row)
+        print(f"case {i:02d}: {status}  {row}", flush=True)
+
+    write_summary(summary)
+    write_results_table(summary, cases)
+
+
+if __name__ == "__main__":
+    # python run_flash_cases.py                         -> run the batch
+    # python run_flash_cases.py --summarize [RUN_NAME]  -> only rebuild summary.csv
+    if len(sys.argv) > 1 and sys.argv[1] == "--summarize":
+        if len(sys.argv) > 2:
+            OUT_DIR = os.path.join(HERE, sys.argv[2])
+        summarize_existing()
+    else:
+        main()
