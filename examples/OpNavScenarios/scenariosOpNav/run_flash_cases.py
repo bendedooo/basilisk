@@ -288,14 +288,13 @@ def read_geolocation(caseDir, flash, t0, tEnd):
 
     Truth = the centre we told Vizard to draw (centerU, centerV) as lat/lon.
     B_err_true = method B vs truth: the end-to-end error of the pipeline.
-    A_err_true = method A vs truth: what is left when the geometry is perfect,
-                 i.e. the error from the detected pixel (centroid + pixel size).
+    (lif_geolocator.py no longer runs method A, so there are no A columns.)
     """
     f = os.path.join(caseDir, GEOLOC_CSV)
     if not os.path.exists(f):
         return {}
     latT, lonT = uv_to_latlon(flash["centerU"], flash["centerV"])
-    first, bErr, aErr = None, [], []
+    first, bErr = None, []
     with open(f, newline="") as fh:
         for row in csv.DictReader(fh):
             try:
@@ -308,27 +307,17 @@ def read_geolocation(caseDir, flash, t0, tEnd):
                 eB = surface_distance_km(float(row["B_lat_deg"]), float(row["B_lon_deg"]), latT, lonT)
             except (KeyError, TypeError, ValueError):
                 eB = None   # method B gave no answer (e.g. no recent Moon disk)
-            try:
-                eA = surface_distance_km(float(row["A_lat_deg"]), float(row["A_lon_deg"]), latT, lonT)
-            except (KeyError, TypeError, ValueError):
-                eA = None
             if eB is not None:
                 bErr.append(eB)
-            if eA is not None:
-                aErr.append(eA)
             if first is None:
                 first = {"t_s": round(t, 3), "B_lat_deg": row.get("B_lat_deg", ""),
                          "B_lon_deg": row.get("B_lon_deg", ""),
-                         "A_lat_deg": row.get("A_lat_deg", ""),
-                         "A_lon_deg": row.get("A_lon_deg", ""),
                          "B_err_true_km": round(eB, 2) if eB is not None else "",
-                         "A_err_true_km": round(eA, 2) if eA is not None else "",
                          "range_err_km": row.get("range_err_km", "")}
     if first is None:
         return {}
     first["n_rows"] = len(bErr)
     first["B_err_true_median_km"] = round(float(np.median(bErr)), 2) if bErr else ""
-    first["A_err_true_median_km"] = round(float(np.median(aErr)), 2) if aErr else ""
     return first
 
 
@@ -390,17 +379,12 @@ def write_summary(summary):
             print(f"  validated (>= {MIN_FRAMES} frames): {nV}/{len(summary)} flashes, "
                   f"{nFAv} false alarms")
     bErr = [r["geo_B_err_true_median_km"] for r in summary if r.get("geo_B_err_true_median_km") != "" and "geo_B_err_true_median_km" in r]
-    aErr = [r["geo_A_err_true_median_km"] for r in summary if r.get("geo_A_err_true_median_km") != "" and "geo_A_err_true_median_km" in r]
     if bErr:
         print(f"Method B vs true flash position: median {np.median(bErr):.1f} km, "
               f"max {np.max(bErr):.1f} km over {len(bErr)} located flashes")
-    if aErr:
-        print(f"Method A vs true flash position: median {np.median(aErr):.1f} km, "
-              f"max {np.max(aErr):.1f} km (pixel/centroid error only)")
     print(f"Details: {os.path.join(OUT_DIR, 'summary.csv')}")
 
 
-KM_PER_PX = 40000.0 * np.deg2rad(10.0) / 1024   # ~6.8 km/px at 40,000 km, 10 deg / 1024 px
 
 
 def _offset_km(lat, lon, latT, lonT):
@@ -427,7 +411,6 @@ def write_results_table(summary, cases):
         latT, lonT = r["true_lat_deg"], r["true_lon_deg"]
         hit = r.get(f"{det}_hit")
         tFirst = r.get(f"{det}_t_first", "")
-        a = _offset_km(r.get("geo_A_lat_deg"), r.get("geo_A_lon_deg"), latT, lonT)
         b = _offset_km(r.get("geo_B_lat_deg"), r.get("geo_B_lon_deg"), latT, lonT)
         f2 = lambda x: "" if x is None or x == "" else round(float(x), 1)
         rows.append({
@@ -450,11 +433,6 @@ def write_results_table(summary, cases):
             "validated": "yes" if r.get(f"{det}_hit_validated") else "no",
             "false_alarms_validated": r.get(f"{det}_false_alarms_validated", ""),
             "rejected": r.get(f"{det}_rejected_events", ""),
-            "A_err_km": f2(r.get("geo_A_err_true_km")),
-            "A_dN_km": f2(a[0]) if a else "",
-            "A_dE_km": f2(a[1]) if a else "",
-            "A_err_px": round(float(r["geo_A_err_true_km"]) / KM_PER_PX, 2)
-                        if r.get("geo_A_err_true_km", "") != "" else "",
             "B_err_km": f2(r.get("geo_B_err_true_km")),
             "B_dN_km": f2(b[0]) if b else "",
             "B_dE_km": f2(b[1]) if b else "",
