@@ -49,7 +49,7 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUN_NAME = "flash_runs_b01_4km_g2_exp"   # gaussian = 2.0, exponential fade
+RUN_NAME = "flash_runs_gauss2_nel"   # gaussian = 2.0, NELIOTA decay rates
 # Batch folder = <RUN_NAME>_n<N>_s<SEED>, set in main() once N is known, so
 # batches of different sizes never share (and overwrite) a folder.
 OUT_DIR = os.path.join(HERE, RUN_NAME)
@@ -82,7 +82,7 @@ SCENARIO_CMD = [sys.executable, "-c", SCENARIO_CODE]
 VIZARD_PROCESS_NAME = "Vizard-AlbedoTest"  # used to clean up a stuck Vizard
 
 N_CASES = 10                 # default answer to "how many cases?"
-SEED = 1                     # same N + same seed -> same flashes
+SEED = 48                    # same N + same seed -> same flashes
 # Camera noise: each case gets its own seed (SEED * NOISE_SEED_STRIDE + case), passed
 # to the camera through BSK_CAMERA_NOISE_SEED. Needs the Basilisk build with
 # camera.noiseSeed. Set SEED_NOISE = False to go back to identical noise in every run.
@@ -122,6 +122,34 @@ SIGMA_V = 0.0030
 FADE_SHAPE = "exponential"   # "linear" or "exponential"
 DECAY_CUTOFF_TAUS = 5.0      # exponential: Vizard switches the flash off after this many tau
 
+# How fast the flash fades (the exponential time constant tau):
+#  "neliota": from NELIOTA's measured light curves (Liakos et al. 2024, A&A 687, A14,
+#             Fig. 15): the I-band magnitude drop 100 ms after peak is roughly normal,
+#             mean 3.16 mag, sd 0.87 mag, observed range 1.5-5.0 mag (23 multiframe LIFs).
+#             An exponential I = I_peak exp(-t/tau) drops dm = (2.5/ln10) * t/tau mag,
+#             so tau = 0.1 s / (dm * ln10 / 2.5): 22-72 ms, typically 34 ms.
+#  "uniform": the earlier rule, fade 0.1-0.4 s and tau = fade / 5 (20-80 ms).
+DECAY_MODEL = "neliota"
+NELIOTA_DM100_MEAN = 3.16    # [mag] I-band drop 100 ms after peak
+NELIOTA_DM100_SD = 0.87      # [mag]
+NELIOTA_DM100_RANGE = (1.5, 5.0)   # [mag] keep draws inside the observed range
+
+
+def draw_decay(u):
+    """One uniform number u in [0, 1) -> (fadeTime, decayTau, dm100) for one case.
+    Using a single uniform draw for either model keeps every other random draw
+    (start time, position) the same when the model is switched."""
+    if DECAY_MODEL == "neliota":
+        from statistics import NormalDist
+        u = min(max(u, 1e-9), 1 - 1e-9)
+        dm = NormalDist(NELIOTA_DM100_MEAN, NELIOTA_DM100_SD).inv_cdf(u)
+        dm = min(max(dm, NELIOTA_DM100_RANGE[0]), NELIOTA_DM100_RANGE[1])
+        tau = float(0.1 / (dm * np.log(10) / 2.5))
+        return round(tau * DECAY_CUTOFF_TAUS, 3), round(tau, 4), round(dm, 2)
+    fade = round(0.1 + 0.3 * u, 3)            # same as rng.uniform(0.1, 0.4)
+    tau = fade / DECAY_CUTOFF_TAUS
+    return fade, round(tau, 4), round(float(0.1 / (tau * np.log(10) / 2.5)), 2)
+
 
 def make_cases(n, seed):
     """Random flashes around the nominal one. Edit freely, or hand-write the list."""
@@ -134,14 +162,15 @@ def make_cases(n, seed):
     cases = []
     for i in range(n):
         t0 = round(float(rng.uniform(*T_START_RANGE)), 2)
-        fade = round(float(rng.uniform(0.1, 0.4)), 3)
+        fade, tau, dm100 = draw_decay(float(rng.uniform()))
         cases.append({
             "startTime": t0,
             "riseTime": 0.01,
             "fadeTime": fade,
             "fadeShape": FADE_SHAPE,
-            "decayTau": round(fade / DECAY_CUTOFF_TAUS, 4),
+            "decayTau": tau,
             "decayCutoffTaus": DECAY_CUTOFF_TAUS,
+            "dm100Mag": dm100,
             "peakIntensity": round(float(peaks[i]), 3),
             "centerU": round(NOMINAL_UV[0] + float(rng.uniform(-UV_JITTER, UV_JITTER)), 4),
             "centerV": round(NOMINAL_UV[1] + float(rng.uniform(-UV_JITTER, UV_JITTER)), 4),
@@ -422,6 +451,7 @@ def write_results_table(summary, cases):
             "duration_s": round(flash_duration(c), 3),
             "shape": c.get("fadeShape", "linear"),
             "tau_s": c.get("decayTau", ""),
+            "dm100_mag": c.get("dm100Mag", ""),
             "sigma_km": c.get("sigmaKm", ""),
             "true_lat_deg": round(latT, 2),
             "true_lon_deg": round(lonT, 2),
