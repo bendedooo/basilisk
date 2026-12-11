@@ -76,3 +76,6 @@ build/
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
+examples/OpNavScenarios/modelsOpNav/img/
+examples/OpNavScenarios/scenariosOpNav/flash_runs*/
+examples/OpNavScenarios/scenariosOpNav/impact_flash_*.csv
