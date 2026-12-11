@@ -131,3 +131,35 @@ def test_far_side_flash_is_not_visible():
     lat, lon, r_N_m, sBN, sCB, PN = _random_scene(rng)
     p = lbf.flash_to_pixel(-lat, lon + 180.0, cam, res, r_N_m, sBN, sCB, PN)
     assert not p["visible"] and p["cos_emission"] < 0
+
+
+# ---------------------------------------------------------------- brightness and injection
+
+def test_peak_magnitude_round_trip():
+    # Area from an I magnitude, then the flux that area sends to Earth gives the magnitude back.
+    T0, m = 3000.0, 9.0
+    A = lbf.area_for_peak_mag_I(m, T0)
+    f_obs = np.pi * lbf.planck_B(lbf.LAMBDA_I_M, T0) * A / (2 * np.pi * lbf.EARTH_MOON_M ** 2)  # W m^-3
+    m_back = -2.5 * np.log10(f_obs * 1e-6 / lbf.F0_I_W_M2_UM)
+    assert m_back == pytest.approx(m, abs=1e-9)
+    assert 0.01 < A < 100.0                     # same order as Yanagisawa 2025's areas (0.2-80 m^2)
+    assert lbf.area_for_peak_mag_I(m - 2.5, T0) == pytest.approx(10 * A)
+
+
+def test_frame_injection_matches_parts_1_and_2():
+    rng = np.random.default_rng(3)
+    res = [1024, 1024]
+    cam = geo.camera_from_config(np.radians(10.0), res)
+    lat, lon, r_N_m, sBN, sCB, PN = _random_scene(rng)
+    flash = lbf.FlashModel(3000.0, 2.0, lbf.diameter_for_dm100(3000.0, 3.16))
+    ap, texp, onset = 2e-3, 1 / 30, 100.0
+    args = (cam, res, r_N_m, sBN, sCB, PN, ap)
+    off = lbf.frame_injection(flash, onset, lat, lon, onset - 0.001, texp, *args)
+    assert not off["active"] and off["electrons"] == [0.0, 0.0, 0.0]
+    on = lbf.frame_injection(flash, onset, lat, lon, onset + 0.02, texp, *args)
+    p = lbf.flash_to_pixel(lat, lon, cam, res, r_N_m, sBN, sCB, PN)
+    assert on["active"] and on["u"] == pytest.approx(p["u"]) and on["v"] == pytest.approx(p["v"])
+    E_vis = lbf.electrons_per_frame(flash, lbf.VIS, [0.02 - texp], texp, p["range_km"] * 1e3, ap)[0]
+    assert on["electrons"][0] == pytest.approx(E_vis) and E_vis > 0
+    late = lbf.frame_injection(flash, onset, lat, lon, onset + 2.0, texp, *args)
+    assert not late["active"]

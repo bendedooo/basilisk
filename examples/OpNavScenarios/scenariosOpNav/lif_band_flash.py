@@ -117,13 +117,23 @@ class FlashModel:
 
         N_b(t) = A(t) * Phi_b(T(t)) * A_ap * tau_opt / (f * pi * d^2)       [e- / s]
 
-    A(t) Phi_b is what the flash emits in the band, and A_ap / (f pi d^2) the share of
-    it that the camera's aperture collects at distance d. f is the anisotropy factor
-    of the lunar impact flash literature, which relates emitted power P to observed
-    flux F by P = F f pi d^2: f = 2 for light emitted isotropically from the surface
-    into the 2 pi sr hemisphere, f = 4 for light emitted high above the surface
-    (Madiedo, Ortiz & Morales 2018, MNRAS 480, 5010, Eq. 2; Madiedo et al. 2014,
-    arXiv:1402.5490, Eq. 1). f = 2 is the usual choice and the default here.
+    This is NELIOTA's blackbody flash model (Liakos et al. 2020, A&A 633, A112,
+    Eqs. 8-10) written in photons per band instead of W m^-2 um^-1:
+
+        Eq. 9:   F_lambda = (1/2) pi B(lambda, T)       half-sphere emitter of radius R
+        Eq. 10:  f_lambda f_a pi d^2 = F_lambda 2 pi R^2
+
+    so the observed flux is f_lambda = pi B * (pi R^2) / (f_a pi d^2). With
+    pi B -> M_p (photon exitance, photon_exitance_band) and A = pi R^2:
+
+        observed photon flux = A Phi_b / (f pi d^2),  times A_ap tau_opt for electrons.
+
+    A is therefore the radiating source's cross-section seen from the camera (pi R^2
+    for NELIOTA's half sphere; Yanagisawa et al. 2025 define it the same way).
+    f is the anisotropy factor: f = 2 for light emitted from the lunar surface into
+    the hemisphere above it, f = 4 for light emitted high above the surface
+    (Madiedo et al. 2015, PSS 111, MIDAS, Eq. 3; Liakos et al. 2020, Eq. 10).
+    f = 2 is the usual choice and the default here.
 
     Time axis: t = 0 at flash onset. The area rises linearly to A over rise_s (the
     same 0.01 s rise as the Vizard flash), the temperature stays at T0 during the rise
@@ -252,3 +262,189 @@ def flash_to_pixel(lat_deg, lon_deg, cam, resolution, r_BN_N_m, sigma_BN, sigma_
     out.update(u=float(u), v=float(v),
                visible=bool(-0.5 <= u <= w - 0.5 and -0.5 <= v <= h - 0.5))
     return out
+
+
+# =============================================================================
+# PART 3 - BRIGHTNESS FROM A MAGNITUDE, AND THE INJECTOR MODULE
+# =============================================================================
+
+# NELIOTA I band: absolute flux of a magnitude-0 source and effective wavelength
+# (Liakos et al. 2020, A&A 633, A112, Eq. 7: f_I = 1.13e-8 * 10^(-m_I/2.5) W m^-2 um^-1;
+# I-band peak transmission 798 nm, Avdellidou & Vaubaillon 2019).
+F0_I_W_M2_UM = 1.13e-8
+LAMBDA_I_M = 798e-9
+EARTH_MOON_M = 3.844e8
+
+
+def planck_B(lam_m, T):
+    """Planck spectral radiance B_lambda(T) [W m^-3 sr^-1] (Liakos et al. 2020, Eq. 8)."""
+    return 2 * H * C ** 2 / lam_m ** 5 / np.expm1(H * C / (lam_m * K_B * T))
+
+
+def area_for_peak_mag_I(mag_I, T0, distance_m=EARTH_MOON_M, anisotropy_f=2.0):
+    r"""Source cross-section A [m^2] of a flash whose peak, seen from Earth, has I magnitude mag_I.
+
+    Inverts NELIOTA's flash model (Liakos et al. 2020, Eqs. 7, 9, 10):
+
+        f_I = 1.13e-8 * 10^(-m_I / 2.5)       [W m^-2 um^-1]   observed at Earth
+        f_I f pi d^2 = F_lambda 2 pi R^2 = pi B(lambda_I, T0) * A ,   A = pi R^2
+
+        A = f_I f pi d^2 / (pi B(lambda_I, T0))
+
+    This lets the simulation set a flash by the brightness NELIOTA would have measured
+    (validated flashes are roughly m_I 6-11), and then put the same flash at any range.
+    """
+    f_I = F0_I_W_M2_UM * 10 ** (-mag_I / 2.5) * 1e6          # [W m^-2 m^-1]
+    return f_I * anisotropy_f * np.pi * distance_m ** 2 / (np.pi * planck_B(LAMBDA_I_M, T0))
+
+
+def frame_injection(flash, onset_s, lat_deg, lon_deg, t_frame_end_s, exposure_s,
+                    cam, resolution, r_BN_N_m, sigma_BN, sigma_CB, J20002Pfix,
+                    aperture_m2, bands=STUDY_BANDS, tau_opt=0.8, anisotropy_f=2.0,
+                    max_duration_s=1.0):
+    r"""What the camera module should inject for one frame.
+
+    The exposure is [t_frame_end - exposure, t_frame_end] (the image time ends it).
+    Position: flash_to_pixel with the true geometry. Electrons: electrons_per_frame at
+    the true range. Inactive before onset, after max_duration_s, or when not visible.
+
+    :return: dict(active, u, v, electrons (one per band), range_km)
+    """
+    t0 = t_frame_end_s - exposure_s - onset_s           # exposure start, from onset
+    out = {"active": False, "u": np.nan, "v": np.nan,
+           "electrons": [0.0] * len(bands), "range_km": np.nan}
+    if t_frame_end_s <= onset_s or t0 > max_duration_s:
+        return out
+    p = flash_to_pixel(lat_deg, lon_deg, cam, resolution, r_BN_N_m, sigma_BN, sigma_CB,
+                       J20002Pfix)
+    out.update(u=p["u"], v=p["v"], range_km=p["range_km"])
+    if not p["visible"]:
+        return out
+    d_m = p["range_km"] * 1000.0
+    out["electrons"] = [float(electrons_per_frame(flash, b, [t0], exposure_s, d_m, aperture_m2,
+                                                  tau_opt, anisotropy_f)[0]) for b in bands]
+    out["active"] = True
+    return out
+
+
+try:
+    from Basilisk.architecture import sysModel, messaging
+    _SysModel = sysModel.SysModel
+except ImportError:  # Parts 1-3's maths can be tested without Basilisk
+    sysModel = messaging = None
+    _SysModel = object
+
+
+class FlashInjector(_SysModel):
+    r"""Tells the camera module (bandMode = 1) where the flash is and how bright it is
+    in each band, every camera frame.
+
+    Add it to the camera's task with a HIGHER priority than the camera (camera 99 ->
+    injector 100), so it runs just before the camera. Switch the Vizard flash off
+    (peakIntensity 0), or the flash is counted twice.
+
+    Inputs (subscribe in the scenario):
+      scStateInMsg    SCStatesMsg          scObject.scStateOutMsg   (true position and attitude)
+      moonStateInMsg  SpicePlanetStateMsg  spiceObject.planetStateOutMsgs[moon]
+    Camera: pass the camera module itself as `camera`; its fieldOfView, resolution and
+    sigma_CB are read, and flashActive / flashU / flashV / flashElectrons are written.
+
+    Flash settings: onset_s, lat_deg, lon_deg, T0_K, dm100_mag (NELIOTA I-band fade),
+    and the brightness as area_m2 or peak_mag_I (I magnitude seen from Earth).
+    Camera settings: exposure_s, aperture_m2 (CIS120 case: pi * 0.0254^2), tau_opt,
+    anisotropy_f, rise_s. Rows of what was injected are kept in self.rows.
+    """
+
+    def __init__(self, camera):
+        super().__init__()
+        self.ModelTag = "flashInjector"
+        self.camera = camera
+        if messaging is not None:
+            self.scStateInMsg = messaging.SCStatesMsgReader()
+            self.moonStateInMsg = messaging.SpicePlanetStateMsgReader()
+        self.onset_s = None
+        self.lat_deg = None
+        self.lon_deg = None
+        self.T0_K = 3000.0
+        self.dm100_mag = 3.16
+        self.area_m2 = None
+        self.peak_mag_I = None
+        self.rise_s = 0.01
+        self.exposure_s = 1.0 / 30.0
+        self.aperture_m2 = np.pi * 0.0254 ** 2
+        self.tau_opt = 0.8
+        self.anisotropy_f = 2.0
+        self.verbose = False
+        self.rows = []
+        self.flash = None
+
+    def Reset(self, CurrentSimNanos):
+        if None in (self.onset_s, self.lat_deg, self.lon_deg):
+            raise ValueError("FlashInjector: set onset_s, lat_deg and lon_deg")
+        area = self.area_m2
+        if area is None:
+            if self.peak_mag_I is None:
+                raise ValueError("FlashInjector: set area_m2 or peak_mag_I")
+            area = float(area_for_peak_mag_I(self.peak_mag_I, self.T0_K,
+                                             anisotropy_f=self.anisotropy_f))
+        d = diameter_for_dm100(self.T0_K, self.dm100_mag)
+        self.flash = FlashModel(self.T0_K, area, d, self.rise_s)
+        self.rows = []
+        self.camera.flashActive = 0
+
+    def UpdateState(self, CurrentSimNanos):
+        cam = self.camera
+        sc = self.scStateInMsg()
+        moon = self.moonStateInMsg()
+        r_rel = np.asarray(sc.r_BN_N, float) - np.asarray(moon.PositionVector, float)
+        res = [int(cam.resolution[0]), int(cam.resolution[1])]
+        inj = frame_injection(self.flash, self.onset_s, self.lat_deg, self.lon_deg,
+                              CurrentSimNanos * 1e-9, self.exposure_s,
+                              camera_from_config(cam.fieldOfView, res), res, r_rel,
+                              list(sc.sigma_BN), list(cam.sigma_CB),
+                              np.array(moon.J20002Pfix, float).reshape(3, 3),
+                              self.aperture_m2, STUDY_BANDS, self.tau_opt, self.anisotropy_f)
+        cam.flashActive = 1 if inj["active"] else 0
+        if inj["active"]:
+            cam.flashU, cam.flashV = inj["u"], inj["v"]
+            cam.flashElectrons = inj["electrons"]
+            row = dict(time_s=CurrentSimNanos * 1e-9, u_px=inj["u"], v_px=inj["v"],
+                       range_km=inj["range_km"],
+                       **{f"E_{b.name}": e for b, e in zip(STUDY_BANDS, inj["electrons"])})
+            self.rows.append(row)
+            if self.verbose:
+                print("flash injected:", row)
+
+
+def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbose=False):
+    r"""Switch the scenario's camera to bandMode and add a FlashInjector for one flash.
+
+    Call after the dynamics model is built (e.g. in the scenario, after SetCamera):
+
+        inj = setup_band_camera(TheScenario, TheScenario.get_DynModel(), flash_cfg)
+
+    flash_cfg is the same dict that run_flash_cases.py writes for Vizard (startTime,
+    riseTime, centerU, centerV, dm100Mag), plus the new keys:
+        T0        [K]   peak temperature (default 3000)
+        peakMagI  [mag] peak I magnitude seen from Earth (NELIOTA scale), or
+        areaM2    [m^2] source cross-section
+        exposure  [s]   exposure time (default: the camera frame interval)
+    Set peakIntensity = 0 in the Vizard config of these runs, so Vizard draws no flash.
+    """
+    cam = camera if camera is not None else dyn.cameraMod
+    cam.bandMode = 1
+    inj = FlashInjector(cam)
+    inj.onset_s = float(flash_cfg["startTime"])
+    inj.lat_deg = (float(flash_cfg["centerV"]) - 0.5) * 180.0      # same as run_flash_cases.uv_to_latlon
+    inj.lon_deg = (float(flash_cfg["centerU"]) - 0.5) * 360.0
+    inj.rise_s = float(flash_cfg.get("riseTime", 0.01))
+    inj.T0_K = float(flash_cfg.get("T0", 3000.0))
+    inj.dm100_mag = float(flash_cfg.get("dm100Mag", 3.16))
+    inj.peak_mag_I = flash_cfg.get("peakMagI")
+    inj.area_m2 = flash_cfg.get("areaM2")
+    inj.exposure_s = float(flash_cfg.get("exposure", dyn.cameraRate))
+    inj.verbose = verbose
+    inj.scStateInMsg.subscribeTo(dyn.scObject.scStateOutMsg)
+    inj.moonStateInMsg.subscribeTo(dyn.gravFactory.spiceObject.planetStateOutMsgs[dyn.moon])
+    SimBase.AddModelToTask(dyn.taskCamera, inj, priority)     # runs before the camera (99)
+    return inj

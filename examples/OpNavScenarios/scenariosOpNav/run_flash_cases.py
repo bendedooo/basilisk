@@ -50,6 +50,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN_NAME = "flash_runs_cis120_rs_nel"   # CIS120 rolling shutter noise, NELIOTA fades
+# BAND_MODE=1 (environment): multi-band camera, flash injected in VIS/NIR/J by
+# lif_band_flash.FlashInjector; Vizard draws no flash (peakIntensity 0 in its config).
+BAND_MODE = os.environ.get("BAND_MODE") == "1"
+RUN_NAME = os.environ.get("RUN_NAME", RUN_NAME + ("_bands" if BAND_MODE else ""))
 # Batch folder = <RUN_NAME>_n<N>_s<SEED>, set in main() once N is known, so
 # batches of different sizes never share (and overwrite) a folder.
 OUT_DIR = os.path.join(HERE, RUN_NAME)
@@ -563,7 +567,8 @@ def run_case(i, flash):
     os.makedirs(caseDir, exist_ok=True)
     cfgPath = os.path.join(caseDir, "flash_config.json")
     with open(cfgPath, "w") as fh:
-        json.dump(flash, fh, indent=2)
+        # band runs: Vizard must not draw the flash, the injector adds it per band
+        json.dump(dict(flash, peakIntensity=0.0) if BAND_MODE else flash, fh, indent=2)
 
     lat, lon = uv_to_latlon(flash["centerU"], flash["centerV"])
     print(f"\n=== case {i:02d}: t0={flash['startTime']} s, peak={flash['peakIntensity']}, "

@@ -50,6 +50,10 @@ Camera::~Camera()
         free(this->pointImageOut);
         this->pointImageOut = nullptr;
     }
+    if (this->pointBandImageOut != nullptr) {
+        free(this->pointBandImageOut);
+        this->pointBandImageOut = nullptr;
+    }
 }
 
 /*! This method performs a complete reset of the module.  Local module variables that retain time varying states
@@ -63,6 +67,66 @@ void Camera::Reset(uint64_t currentSimNanos)
     if (this->noiseSeed >= 0) {
         this->noiseRng = cv::RNG((uint64) this->noiseSeed);
     }
+    /*! One independent generator per band (bandMode = 1): seeded from noiseSeed, or the clock if it is < 0 */
+    for (int b = 0; b < 3; ++b) {
+        uint64 seed = (this->noiseSeed >= 0)
+            ? (uint64) this->noiseSeed * 7919ULL + 101ULL * (uint64)(b + 1)
+            : (uint64) cv::getTickCount() + 101ULL * (uint64)(b + 1);
+        this->bandRng[b] = cv::RNG(seed);
+    }
+}
+
+/*! Sensor numbers of band b (0 = VIS, 1 = NIR, 2 = J) as one struct. */
+bandimg::BandSensor Camera::bandSensor(int b) const
+{
+    bandimg::BandSensor p;
+    p.backgroundScale = this->bandBackgroundScale[b];
+    p.readNoiseElectrons = this->bandReadNoiseElectrons[b];
+    p.darkElectrons = this->bandDarkElectrons[b];
+    p.fullWellElectrons = this->bandFullWellElectrons[b];
+    p.gainElectronsPerDN = this->bandGainElectronsPerDN[b];
+    p.cosmicRaysPerFrame = this->bandCosmicRaysPerFrame[b];
+    p.cosmicRayElectrons = this->cosmicRayElectrons;
+    return p;
+}
+
+/*!
+ * Multi-band image formation (bandMode = 1), see bandImaging.h.
+ * @param mSrc rendered image from Vizard (the flash should be switched off there)
+ * @param mVis8 VIS band as an 8-bit, 3-channel image (full well = 255), for the existing modules
+ * @param mBands16 VIS / NIR / J as a 16-bit, 3-channel image (channel 0 = VIS)
+ */
+void Camera::makeBandImages(const cv::Mat& mSrc, cv::Mat &mVis8, cv::Mat &mBands16)
+{
+    cv::Mat gray;
+    if (mSrc.channels() == 3) { cv::cvtColor(mSrc, gray, cv::COLOR_BGR2GRAY); }
+    else if (mSrc.channels() == 4) { cv::cvtColor(mSrc, gray, cv::COLOR_BGRA2GRAY); }
+    else { gray = mSrc; }
+    cv::Mat grayF;
+    gray.convertTo(grayF, CV_32F);
+    /*! The optics blur the scene first (as in noiseModel 1); the flash's PSF is added separately */
+    if (this->blurParam > 0) {
+        int blurSize = (int) std::round(this->blurParam);
+        if (blurSize % 2 == 0) { blurSize += 1; }
+        cv::blur(grayF, grayF, cv::Size(blurSize, blurSize), cv::Point(-1, -1));
+    }
+    std::vector<cv::Mat> dn(3);
+    cv::Mat eVis;
+    for (int b = 0; b < 3; ++b) {
+        const bandimg::BandSensor p = this->bandSensor(b);
+        cv::Mat e = grayF * (this->electronsPerDN * p.backgroundScale);       // [e-]
+        if (this->flashActive) {
+            bandimg::addGaussianPsf(e, this->flashU, this->flashV, this->flashPsfSigmaPx,
+                                    this->flashElectrons[b]);
+        }
+        bandimg::addSensorNoise(e, p, this->bandRng[b]);
+        bandimg::addCosmicRays(e, p, this->bandRng[b]);
+        dn[b] = bandimg::electronsToDN16(e, p);
+        if (b == 0) { eVis = e; }
+    }
+    cv::merge(dn, mBands16);
+    cv::Mat vis8 = bandimg::electronsTo8bit(eVis, this->bandSensor(0));
+    cv::cvtColor(vis8, mVis8, cv::COLOR_GRAY2BGR);
 }
 
 /*!
@@ -455,7 +519,12 @@ void Camera::UpdateState(uint64_t currentSimNanos)
             this->bskLogger.bskError("camera: failed to decode image from input buffer.");
         }
     }
-    this->applyFilters(imageCV, blurred);
+    cv::Mat bands16;
+    if (this->bandMode == 1) {
+        this->makeBandImages(imageCV, blurred, bands16);
+    } else {
+        this->applyFilters(imageCV, blurred);
+    }
     if (this->saveImages == 1){
         if (!cv::imwrite(localPath, blurred)) {
             bskLogger.bskLog(BSK_WARNING, "camera: wasn't able to save the camera module image" );
@@ -495,4 +564,32 @@ void Camera::UpdateState(uint64_t currentSimNanos)
     imageOut.imagePointer = this->pointImageOut;
 
     this->imageOutMsg.write(&imageOut, this->moduleID, currentSimNanos);
+
+    /*! - Multi-band output: the three bands as one 16-bit, 3-channel PNG */
+    if (this->bandMode == 1 && !bands16.empty()) {
+        if (this->saveImages == 1 && localPath.size() > 4) {
+            std::string bandPath = localPath.substr(0, localPath.size() - 4) + "_bands.png";
+            if (!cv::imwrite(bandPath, bands16)) {
+                bskLogger.bskLog(BSK_WARNING, "camera: wasn't able to save the band image");
+            }
+        }
+        if (this->pointBandImageOut != nullptr) {
+            free(this->pointBandImageOut);
+            this->pointBandImageOut = nullptr;
+        }
+        std::vector<unsigned char> bandBuf;
+        if (!cv::imencode(".png", bands16, bandBuf, compression) || bandBuf.empty()) {
+            bskLogger.bskError("camera: failed to encode band image output buffer.");
+        }
+        CameraImageMsgPayload bandOut = imageOut;   // same time tag and camera ID
+        bandOut.imageType = bands16.channels();
+        bandOut.imageBufferLength = (int32_t)bandBuf.size();
+        this->pointBandImageOut = malloc(bandBuf.size());
+        if (this->pointBandImageOut == nullptr) {
+            bskLogger.bskError("camera: failed to allocate band image output buffer.");
+        }
+        memcpy(this->pointBandImageOut, bandBuf.data(), bandBuf.size());
+        bandOut.imagePointer = this->pointBandImageOut;
+        this->bandImageOutMsg.write(&bandOut, this->moduleID, currentSimNanos);
+    }
 }

@@ -249,6 +249,21 @@ class scenario_OpNav(BSKScenario):
         self.lifGeo.moonStateInMsg.subscribeTo(spice.planetStateOutMsgs[DynModel.moon])
         self.masterSim.AddModelToTask("flashDetectionTask", self.lifGeo, 12)
 
+        # Multi-band camera (VIS / NIR / J), only when BAND_MODE=1: the flash is injected
+        # in each band by lif_band_flash.FlashInjector, which runs just before the camera.
+        # Brightness: peakMagI in the flash config, else BAND_PEAK_MAG_I (default 9).
+        self.flashInj = None
+        if os.environ.get("BAND_MODE") == "1":
+            import json
+            from lif_band_flash import setup_band_camera
+            with open(os.environ["VIZ_FLASH_CONFIG"]) as fh:
+                flash_cfg = json.load(fh)
+            flash_cfg.setdefault("peakMagI", float(os.environ.get("BAND_PEAK_MAG_I", 9.0)))
+            flash_cfg.setdefault("T0", 3000.0)
+            self.flashInj = setup_band_camera(self.masterSim, DynModel, flash_cfg, verbose=True)
+            print(f"BAND_MODE: flash injected in VIS/NIR/J, peak m_I = {flash_cfg['peakMagI']}, "
+                  f"T0 = {flash_cfg['T0']} K")
+
         return
 
     def pull_outputs(self, showPlots):
@@ -266,6 +281,15 @@ class scenario_OpNav(BSKScenario):
         self.lifGeo.write_csv("impact_flash_locations.csv")
         print(f"\nLIF geolocation: {len(self.lifGeo.rows)} flash candidates located, "
               f"saved to impact_flash_locations.csv")
+        if self.flashInj is not None:
+            import csv
+            rows = self.flashInj.rows
+            with open("impact_flash_injected.csv", "w", newline="") as fh:
+                if rows:
+                    w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                    w.writeheader()
+                    w.writerows(rows)
+            print(f"BAND_MODE: flash injected in {len(rows)} frames, saved to impact_flash_injected.csv")
 
         ## Attitude
         sigma_BN = simHelpers.addTimeColumn(self.scRec.times(), self.scRec.sigma_BN)

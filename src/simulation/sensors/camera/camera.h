@@ -27,6 +27,7 @@
 #include "opencv2/highgui.hpp"
 #include "opencv2/core/mat.hpp"
 #include "opencv2/imgcodecs.hpp"
+#include "bandImaging.h"
 
 #include "architecture/msgPayloadDefC/CameraImageMsgPayload.h"
 #include "architecture/msgPayloadDefC/CameraConfigMsgPayload.h"
@@ -51,6 +52,7 @@ public:
     void addCosmicRay(const cv::Mat&, cv::Mat &mDst, float, double, int);
     void addCosmicRayBurst(const cv::Mat&, cv::Mat &mDst, double);
     void addEmccdNoise(const cv::Mat&, cv::Mat &mDst);
+    void makeBandImages(const cv::Mat& mSrc, cv::Mat &mVis8, cv::Mat &mBands16);
     void applyFilters(cv::Mat &mSource, cv::Mat &mDst);
 
 public:
@@ -100,6 +102,29 @@ public:
     double excessNoiseFactor{1.41421356}; //!< EM-gain excess noise factor F (sqrt(2) for a high-gain EMCCD)
     double readNoiseElectrons{0.2};     //!< [e- rms] read noise referred to the input (read noise / EM gain)
     double darkElectrons{0.0};          //!< [e-/pixel/frame] dark signal plus clock-induced charge (mean)
+
+    /*! Multi-band mode (VIS / NIR / J), used when bandMode = 1 (see bandImaging.h).
+     *  The rendered image becomes the background of three bands (electrons = gray *
+     *  electronsPerDN * bandBackgroundScale[b]); the flash is injected in electrons
+     *  per band at (flashU, flashV); each band gets its own shot/read noise and cosmic
+     *  rays. bandImageOutMsg: 3-channel 16-bit PNG, channel 0 (B) = VIS, 1 (G) = NIR,
+     *  2 (R) = J. imageOutMsg: the VIS band as an 8-bit image (full well = 255), so the
+     *  existing detector and Hough circles keep working. Index 0/1/2 = VIS/NIR/J. */
+    int bandMode{0};                    //!< 0 (default): off, module behaves as before. 1: multi-band
+    Message<CameraImageMsgPayload> bandImageOutMsg;   //!< 3-band 16-bit image (bandMode = 1 only)
+    double bandBackgroundScale[3]{1.0, 1.0, 1.0};     //!< [-] Moon brightness per band relative to the render
+    double bandReadNoiseElectrons[3]{7.0, 7.0, 50.0}; //!< [e- rms] (J: InGaAs placeholder)
+    double bandDarkElectrons[3]{300.0, 300.0, 300.0}; //!< [e-/pixel/frame] dark + stray light (mean)
+    double bandFullWellElectrons[3]{45000.0, 45000.0, 45000.0}; //!< [e-] saturation
+    double bandGainElectronsPerDN[3]{11.0, 11.0, 11.0};         //!< [e-/DN] 16-bit output gain (~12-bit range)
+    double bandCosmicRaysPerFrame[3]{0.0, 0.0, 0.0};  //!< [-] mean cosmic-ray hits per frame, per band
+    double cosmicRayElectrons{3000.0};  //!< [e-] typical charge of one hit
+    /*! Flash to inject this frame; a flash injector module sets these before the camera runs */
+    int flashActive{0};                 //!< 1: add the flash this frame
+    double flashU{0.0};                 //!< [px] column of the flash centre (pixel centres at integers)
+    double flashV{0.0};                 //!< [px] row of the flash centre
+    double flashPsfSigmaPx{0.7};        //!< [px] Gaussian PSF width of the optics
+    double flashElectrons[3]{0.0, 0.0, 0.0}; //!< [e-] flash electrons collected this exposure, per band
     Eigen::Vector3d hsv{Eigen::Vector3d::Zero()};    //!< (double) HSV color correction, H (-pi/pi) hue shift, S and V are percent multipliers
     Eigen::Vector3d bgrPercent{Eigen::Vector3d::Zero()}; //!< (int) BGR color correction values as percent
 
@@ -109,6 +134,9 @@ private:
     uint64_t localCurrentSimNanos{};
     cv::RNG noiseRng;           //!< gaussian-noise generator, re-seeded from noiseSeed in Reset()
     void* pointImageOut{nullptr};      //!< void pointer for image memory passing
+    cv::RNG bandRng[3];                //!< per-band noise generators (bandMode = 1), seeded in Reset()
+    void* pointBandImageOut{nullptr};  //!< memory of the 3-band image passed in bandImageOutMsg
+    bandimg::BandSensor bandSensor(int b) const;
 };
 
 /* @} */
