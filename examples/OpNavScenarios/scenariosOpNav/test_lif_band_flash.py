@@ -1,0 +1,133 @@
+#
+#  Tests for lif_band_flash.py (plain numpy, no Basilisk needed):
+#      python -m pytest test_lif_band_flash.py -q
+#
+import numpy as np
+import pytest
+
+import lif_band_flash as lbf
+import lif_geolocator as geo
+
+
+# ---------------------------------------------------------------- photometry
+
+def test_planck_band_matches_narrow_band_estimate():
+    # A 1 nm band ~ M_p at its centre times 1 nm.
+    T, lam = 3000.0, 1000e-9
+    band = lbf.Band("narrow", 999.5, 1000.5, qe=1.0)
+    x = lbf.H * lbf.C / (lam * lbf.K_B * T)
+    expected = 2 * np.pi * lbf.C / lam ** 4 / np.expm1(x) * 1e-9
+    assert lbf.photon_exitance_band(T, band) == pytest.approx(expected, rel=1e-4)
+
+
+def test_planck_scales_with_qe_and_vectorizes():
+    T = np.array([2000.0, 3000.0, 4000.0])
+    a = lbf.photon_exitance_band(T, lbf.Band("a", 700, 900, 1.0))
+    b = lbf.photon_exitance_band(T, lbf.Band("b", 700, 900, 0.5))
+    assert a.shape == (3,) and np.allclose(b, 0.5 * a)
+    assert np.all(np.diff(a) > 0)          # hotter -> brighter
+
+
+def test_droplet_cooling_obeys_radiation_law():
+    T0, d = 3000.0, 2e-4
+    a = 6 * lbf.SIGMA_SB / (2400.0 * 1300.0 * d)
+    assert lbf.droplet_temperature(0.0, T0, d) == pytest.approx(T0)
+    t, h = 0.02, 1e-6
+    dTdt = (lbf.droplet_temperature(t + h, T0, d) - lbf.droplet_temperature(t - h, T0, d)) / (2 * h)
+    assert dTdt == pytest.approx(-a * lbf.droplet_temperature(t, T0, d) ** 4, rel=1e-5)
+
+
+@pytest.mark.parametrize("dm", [1.5, 3.16, 5.0])
+@pytest.mark.parametrize("T0", [2500.0, 3500.0, 4500.0])
+def test_calibration_hits_neliota_drop(T0, dm):
+    d = lbf.diameter_for_dm100(T0, dm)
+    drop = lbf.FlashModel(T0, 1.0, d).band_magnitude_drop(lbf.NELIOTA_I, 0.1)
+    assert drop == pytest.approx(dm, abs=1e-3)
+
+
+def test_short_wavelengths_fade_faster():
+    d = lbf.diameter_for_dm100(3000.0, 3.16)
+    f = lbf.FlashModel(3000.0, 1.0, d)
+    drops = [f.band_magnitude_drop(b, 0.1) for b in (lbf.VIS, lbf.NIR, lbf.J)]
+    assert drops[0] > drops[1] > drops[2] > 0
+
+
+def test_exposure_integration_of_steady_source():
+    # Huge droplets barely cool: E = rate * t_exp.
+    f = lbf.FlashModel(3000.0, 10.0, 1e3, rise_s=0.0)
+    kw = dict(distance_m=4e7, aperture_m2=np.pi * 0.0254 ** 2)
+    rate = f.band_rate(0.0, lbf.VIS, **kw)
+    E = lbf.electrons_per_frame(f, lbf.VIS, [0.0, 0.05], 0.03, **kw)
+    assert np.allclose(E, rate * 0.03, rtol=1e-4)
+
+
+def test_rate_follows_anisotropy_convention():
+    # N = A Phi A_ap tau / (f pi d^2): f = 2 by default, f = 4 gives half.
+    f = lbf.FlashModel(3000.0, 10.0, 1e3, rise_s=0.0)
+    kw = dict(distance_m=4e7, aperture_m2=2e-3, tau_opt=0.8)
+    expected = 10.0 * lbf.photon_exitance_band(3000.0, lbf.J) * 2e-3 * 0.8 / (2 * np.pi * 4e7 ** 2)
+    assert f.band_rate(0.0, lbf.J, **kw) == pytest.approx(expected, rel=1e-6)
+    assert f.band_rate(0.0, lbf.J, anisotropy_f=4.0, **kw) == pytest.approx(expected / 2, rel=1e-6)
+
+
+def test_no_light_before_onset():
+    f = lbf.FlashModel(3000.0, 10.0, 2e-4)
+    E = lbf.electrons_per_frame(f, lbf.J, [-0.1], 0.03, distance_m=4e7, aperture_m2=2e-3)
+    assert E[0] == 0.0
+
+
+# ---------------------------------------------------------------- geometry
+
+def _random_scene(rng):
+    """Spacecraft ~40,000 km from the Moon, camera pointed near a visible flash."""
+    lat, lon = rng.uniform(-60, 60), rng.uniform(-180, 180)
+    X_P = lbf.lat_lon_to_moon_xyz(lat, lon)
+    PN = geo.mrp_to_dcm(rng.normal(size=3) * 0.3)           # some Moon orientation
+    up = X_P / np.linalg.norm(X_P)
+    r_P = X_P + up * 4e4 + rng.normal(size=3) * 3e3          # above the flash
+    r_N_m = PN.T @ r_P * 1000.0
+    # attitude: camera +z toward the Moon centre, then a small random tilt
+    z = -r_P / np.linalg.norm(r_P)
+    x = np.cross([0, 0, 1.0], z); x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    CP = np.vstack([x, y, z])                                # [CP]: Moon-fixed -> camera
+    sigma_CB = np.array([0.01, -0.02, 0.005])
+    CB = geo.mrp_to_dcm(sigma_CB)
+    BN = CB.T @ CP @ PN                                      # so that [CB][BN][PN]^T = [CP]
+    q = _dcm_to_mrp(BN)
+    return lat, lon, r_N_m, q, sigma_CB, PN
+
+
+def _dcm_to_mrp(Cm):
+    # Shepperd-free version good enough for test rotations (trace > -1)
+    tr = np.trace(Cm)
+    zeta = np.sqrt(tr + 1.0)
+    return np.array([Cm[1, 2] - Cm[2, 1], Cm[2, 0] - Cm[0, 2], Cm[0, 1] - Cm[1, 0]]) / (zeta * (zeta + 2.0))
+
+
+def test_mrp_helper_roundtrip():
+    s = np.array([0.1, -0.2, 0.05])
+    assert np.allclose(_dcm_to_mrp(geo.mrp_to_dcm(s)), s, atol=1e-12)
+
+
+def test_projection_is_inverse_of_method_a():
+    rng = np.random.default_rng(1)
+    res = [1024, 1024]
+    cam = geo.camera_from_config(np.radians(10.0), res)
+    for _ in range(50):
+        lat, lon, r_N_m, sBN, sCB, PN = _random_scene(rng)
+        p = lbf.flash_to_pixel(lat, lon, cam, res, r_N_m, sBN, sCB, PN)
+        assert p["visible"]
+        back = geo.method_a(p["u"], p["v"], cam, r_N_m, sBN, sCB, PN)
+        assert back is not None
+        assert back[0] == pytest.approx(lat, abs=1e-6)
+        assert ((back[1] - lon + 180) % 360 - 180) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_far_side_flash_is_not_visible():
+    rng = np.random.default_rng(2)
+    res = [1024, 1024]
+    cam = geo.camera_from_config(np.radians(10.0), res)
+    lat, lon, r_N_m, sBN, sCB, PN = _random_scene(rng)
+    p = lbf.flash_to_pixel(-lat, lon + 180.0, cam, res, r_N_m, sBN, sCB, PN)
+    assert not p["visible"] and p["cos_emission"] < 0
