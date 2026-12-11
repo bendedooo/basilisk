@@ -49,7 +49,7 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUN_NAME = "flash_runs_gauss2_nel"   # gaussian = 2.0, NELIOTA decay rates
+RUN_NAME = "flash_runs_cis120_rs_nel"   # CIS120 rolling shutter noise, NELIOTA fades
 # Batch folder = <RUN_NAME>_n<N>_s<SEED>, set in main() once N is known, so
 # batches of different sizes never share (and overwrite) a folder.
 OUT_DIR = os.path.join(HERE, RUN_NAME)

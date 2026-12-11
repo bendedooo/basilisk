@@ -618,7 +618,7 @@ class BSKFswModels():
         self.impactFlashDetection.limbMargin = int(round(4 * pxScale))
         # Images have no camera noise, so every pixel's learned sigma sits at this floor;
         # 1.0 makes the trigger 6 gray levels (kHigh = 6) instead of 3
-        self.impactFlashDetection.sigmaMin = 1.0
+        self.impactFlashDetection.sigmaMin = 0.3   # real noise is ~0.4-0.5 gray levels; let the detector use it
 
     def SetPixelLineConversion(self, SimBase):
         self.pixelLine.circlesInMsg.subscribeTo(self.opnavCirclesMsg)

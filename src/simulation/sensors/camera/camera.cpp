@@ -161,6 +161,52 @@ void Camera::addGaussianNoise(const cv::Mat& mSrc, cv::Mat &mDst, double Mean, d
 }
 
 /*!
+ * Adds signal-dependent noise like an EMCCD: shot noise on the photo-electrons, multiplied by the EM-gain
+ * excess noise factor, plus dark signal and read noise. Gaussian approximation of the Poisson/EM-gain
+ * statistics, good above a few electrons per pixel. One noise field is added to all colour channels, as
+ * for a monochrome sensor, so the grayscale image sees the full noise.
+ *   signal  S = DN * electronsPerDN + darkElectrons                      [e-]
+ *   sigma   = sqrt(F^2 * S + readNoiseElectrons^2) / electronsPerDN      [DN]
+ * @param mSrc source image (8-bit, 1 or 3 channels)
+ * @param mDst destination of modified image
+ */
+void Camera::addEmccdNoise(const cv::Mat& mSrc, cv::Mat &mDst){
+    const double k = std::max(this->electronsPerDN, 1e-6);
+    const double F2 = this->excessNoiseFactor * this->excessNoiseFactor;
+    const double dark = std::max(this->darkElectrons, 0.0);
+
+    cv::Mat gray;
+    if (mSrc.channels() == 3) { cv::cvtColor(mSrc, gray, cv::COLOR_BGR2GRAY); }
+    else if (mSrc.channels() == 4) { cv::cvtColor(mSrc, gray, cv::COLOR_BGRA2GRAY); }
+    else { gray = mSrc; }
+    cv::Mat grayF;
+    gray.convertTo(grayF, CV_32F);
+
+    /*! Noise standard deviation per pixel, in gray levels */
+    cv::Mat variance = (grayF * k + dark) * F2 + this->readNoiseElectrons * this->readNoiseElectrons;
+    cv::Mat sigmaDN;
+    cv::sqrt(variance, sigmaDN);
+    sigmaDN = sigmaDN / k;
+
+    /*! Unit normal draws from the seeded generator (or OpenCV's global one when noiseSeed < 0) */
+    cv::Mat noise(mSrc.size(), CV_32F);
+    if (this->noiseSeed >= 0) {
+        this->noiseRng.fill(noise, cv::RNG::NORMAL, cv::Scalar::all(0.0), cv::Scalar::all(1.0));
+    } else {
+        cv::theRNG().fill(noise, cv::RNG::NORMAL, cv::Scalar::all(0.0), cv::Scalar::all(1.0));
+    }
+    noise = noise.mul(sigmaDN) + dark / k;    // dark signal also raises the mean
+
+    std::vector<cv::Mat> layers(mSrc.channels(), noise);
+    cv::Mat noiseN;
+    cv::merge(layers, noiseN);
+    cv::Mat srcF;
+    mSrc.convertTo(srcF, CV_MAKETYPE(CV_32F, mSrc.channels()));
+    srcF += noiseN;
+    srcF.convertTo(mDst, mSrc.type());        // rounds and clips to 0..255 (saturation)
+}
+
+/*!
  * Adds dead and hot pixels to an image.
  * @param mSrc source image
  * @param mDst destination of modified image
@@ -281,18 +327,28 @@ void Camera::applyFilters(cv::Mat &mSource, cv::Mat &mDst){
     cv::Mat mFilters(mSource.size(), mSource.type());
     mSource.convertTo(mFilters, mSource.type());
 
-    if (this->gaussian > 0){
-        float scale = 2;
-        this->addGaussianNoise(mFilters, mFilters, 0, this->gaussian * scale);
-        cv::threshold(mFilters, mFilters, this->gaussian*6, 255, cv::THRESH_TOZERO);
-    }
-    if(this->blurParam > 0){
-        int blurSize = (int) std::round(this->blurParam);
-        if (blurSize%2 == 0){ blurSize+=1; }
-        cv::blur(mFilters,
-                 mFilters,
-                 cv::Size(blurSize, blurSize),
-                 cv::Point(-1 , -1));
+    if (this->noiseModel == 1) {
+        /*! Like a real camera: the optics blur the scene, then the sensor adds noise to each pixel */
+        if(this->blurParam > 0){
+            int blurSize = (int) std::round(this->blurParam);
+            if (blurSize%2 == 0){ blurSize+=1; }
+            cv::blur(mFilters, mFilters, cv::Size(blurSize, blurSize), cv::Point(-1 , -1));
+        }
+        this->addEmccdNoise(mFilters, mFilters);
+    } else {
+        if (this->gaussian > 0){
+            float scale = 2;
+            this->addGaussianNoise(mFilters, mFilters, 0, this->gaussian * scale);
+            cv::threshold(mFilters, mFilters, this->gaussian*6, 255, cv::THRESH_TOZERO);
+        }
+        if(this->blurParam > 0){
+            int blurSize = (int) std::round(this->blurParam);
+            if (blurSize%2 == 0){ blurSize+=1; }
+            cv::blur(mFilters,
+                     mFilters,
+                     cv::Size(blurSize, blurSize),
+                     cv::Point(-1 , -1));
+        }
     }
     if(this->darkCurrent > 0){
         float scale = 15;

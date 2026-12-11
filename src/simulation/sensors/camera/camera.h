@@ -50,6 +50,7 @@ public:
     void addSaltPepper(const cv::Mat&, cv::Mat &mDst, float, float);
     void addCosmicRay(const cv::Mat&, cv::Mat &mDst, float, double, int);
     void addCosmicRayBurst(const cv::Mat&, cv::Mat &mDst, double);
+    void addEmccdNoise(const cv::Mat&, cv::Mat &mDst);
     void applyFilters(cv::Mat &mSource, cv::Mat &mDst);
 
 public:
@@ -88,6 +89,17 @@ public:
                                 //!< >= 0: both are drawn from this seed, so runs with different seeds get
                                 //!< independent noise and a run with the same seed repeats it exactly.
     double blurParam{};        //!< Blur over image in pixels
+
+    /*! Signal-dependent (EMCCD-like) noise, used when noiseModel = 1 */
+    int noiseModel{0};                  //!< 0 (default): original filters (gaussian added before blur, then
+                                        //!< pixels below 6*gaussian set to 0). 1: blur first (optics), then
+                                        //!< shot noise that grows with brightness, no black cutoff; the
+                                        //!< gaussian setting is ignored. Seeded by noiseSeed like the others.
+    double electronsPerDN{9.5};         //!< [e-/DN] photo-electrons per gray level, before EM gain. Sets how
+                                        //!< bright the scene is in electrons; a smaller value means more noise.
+    double excessNoiseFactor{1.41421356}; //!< EM-gain excess noise factor F (sqrt(2) for a high-gain EMCCD)
+    double readNoiseElectrons{0.2};     //!< [e- rms] read noise referred to the input (read noise / EM gain)
+    double darkElectrons{0.0};          //!< [e-/pixel/frame] dark signal plus clock-induced charge (mean)
     Eigen::Vector3d hsv{Eigen::Vector3d::Zero()};    //!< (double) HSV color correction, H (-pi/pi) hue shift, S and V are percent multipliers
     Eigen::Vector3d bgrPercent{Eigen::Vector3d::Zero()}; //!< (int) BGR color correction values as percent
 

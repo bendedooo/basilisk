@@ -161,7 +161,19 @@ class BSKDynamicModels:
             )
 
         # Noise parameters
-        self.cameraMod.gaussian = 2.0   # ~1.3 gray levels after the 3x3 blur
+        self.cameraMod.gaussian = 2.0   # used only by the old noise model (noiseModel 0)
+        # Realistic camera noise: CCD201-20, large-signal output (OSL), no EM gain, 14-bit ADC.
+        # Blur first, then noise that grows with brightness. Values give the real camera's
+        # noise-to-signal ratio on the 8-bit images (~0.4 gray levels on the night side).
+        if hasattr(self.cameraMod, "noiseModel"):
+            self.cameraMod.noiseModel = 1   # realistic noise: blur first, then brightness-dependent noise
+            self.cameraMod.electronsPerDN = 176.0       # CIS120: 45 ke- full well / 255 gray levels (assumed)
+            self.cameraMod.excessNoiseFactor = 1.0   # no EM gain
+            self.cameraMod.readNoiseElectrons = 7.0      # CIS120 rolling shutter, datasheet 4-7 e- (cautious end)
+            self.cameraMod.darkElectrons = 300.0   # in-field stray light, e-/pixel/frame (doc: 100s)
+        else:
+            print("WARNING: this Basilisk build has no camera.noiseModel; rebuild Basilisk. "
+                  "Using the old gaussian noise.")
         # Noise seed: run_flash_cases.py gives each case its own seed through
         # BSK_CAMERA_NOISE_SEED. Without it (-1) the noise is the same in every run.
         if hasattr(self.cameraMod, "noiseSeed"):
