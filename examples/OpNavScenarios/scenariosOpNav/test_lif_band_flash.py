@@ -218,3 +218,25 @@ def test_add_band_detectors_copies_settings_and_sets_inputs(monkeypatch, tmp_pat
     assert lines[0] == "time_s,valid,x,y,radius" and len(lines) == 3
     row = [float(x) for x in lines[2].split(",")]
     assert row == [2.0, 1.0, 10.0, 20.0, 1.5]
+
+
+def test_band_overrides_qe_and_read_noise():
+    """BAND_QE / BAND_READ_NOISE set the QE of the study bands and the camera's
+    read noise; one value applies to all three bands."""
+    import types
+    from lif_band_flash import apply_band_overrides, STUDY_BANDS
+    saved = [b.qe for b in STUDY_BANDS]
+    try:
+        cam = types.SimpleNamespace(bandReadNoiseElectrons=[7, 7, 50])
+        out = apply_band_overrides(cam, {}, env={"BAND_QE": "0.8", "BAND_READ_NOISE": "7"})
+        assert [b.qe for b in STUDY_BANDS] == [0.8, 0.8, 0.8]
+        assert cam.bandReadNoiseElectrons == [7.0, 7.0, 7.0]
+        assert out == {"qe": [0.8, 0.8, 0.8], "read_noise": [7.0, 7.0, 7.0]}
+        apply_band_overrides(cam, {"bandQE": "0.7,0.5,0.6"}, env={})
+        assert [b.qe for b in STUDY_BANDS] == [0.7, 0.5, 0.6]
+        assert apply_band_overrides(cam, {}, env={}) == {}
+        with pytest.raises(ValueError):
+            apply_band_overrides(cam, {}, env={"BAND_QE": "0.8,0.8"})
+    finally:
+        for b, q in zip(STUDY_BANDS, saved):
+            b.qe = q

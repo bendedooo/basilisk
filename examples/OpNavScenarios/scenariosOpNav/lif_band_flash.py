@@ -416,6 +416,40 @@ class FlashInjector(_SysModel):
                 print("flash injected:", row)
 
 
+def _three(text, what):
+    vals = [float(x) for x in str(text).replace(" ", "").split(",")]
+    if len(vals) == 1:
+        vals *= 3
+    if len(vals) != 3:
+        raise ValueError(f"{what}: give one value or three (VIS,NIR,J), got {text!r}")
+    return vals
+
+
+def apply_band_overrides(cam, flash_cfg=None, env=None, verbose=False):
+    r"""Per-run band settings, from the flash config or the environment:
+        bandQE / BAND_QE                  QE of VIS, NIR, J, e.g. "0.8" or "0.8,0.4,0.8"
+        bandReadNoise / BAND_READ_NOISE   read noise [e-] of VIS, NIR, J, e.g. "7"
+    One value applies to all three bands. QE changes the flash electrons only
+    (the background is the same Vizard image in every band). Returns what was set."""
+    import os
+    env = os.environ if env is None else env
+    cfg = flash_cfg or {}
+    out = {}
+    qe = cfg.get("bandQE", env.get("BAND_QE"))
+    if qe not in (None, ""):
+        for band, v in zip(STUDY_BANDS, _three(qe, "BAND_QE")):
+            band.qe = v
+        out["qe"] = [b.qe for b in STUDY_BANDS]
+    rn = cfg.get("bandReadNoise", env.get("BAND_READ_NOISE"))
+    if rn not in (None, ""):
+        vals = _three(rn, "BAND_READ_NOISE")
+        cam.bandReadNoiseElectrons = vals
+        out["read_noise"] = vals
+    if verbose and out:
+        print("BAND_MODE overrides:", out)
+    return out
+
+
 def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbose=False):
     r"""Switch the scenario's camera to bandMode and add a FlashInjector for one flash.
 
@@ -433,6 +467,7 @@ def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbos
     """
     cam = camera if camera is not None else dyn.cameraMod
     cam.bandMode = 1
+    apply_band_overrides(cam, flash_cfg, verbose=verbose)
     inj = FlashInjector(cam)
     inj.onset_s = float(flash_cfg["startTime"])
     inj.lat_deg = (float(flash_cfg["centerV"]) - 0.5) * 180.0      # same as run_flash_cases.uv_to_latlon
