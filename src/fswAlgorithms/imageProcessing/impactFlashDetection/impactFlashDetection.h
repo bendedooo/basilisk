@@ -50,6 +50,8 @@ public:
     double highThresholdRatio; //!< [-] High threshold multiplier
     double lowThresholdRatio; //!< [-] Low threshold multiplier
     int32_t minFlashFrames;       //!< [frames] a candidate must persist this many frames to be confirmed
+    int32_t inputChannel;         //!< [-] -1: colour image to gray (default); 0, 1, 2: use that channel (B, G, R) of an 8- or 16-bit image
+    double inputScale;            //!< [-] multiplies the input values before processing (default 1), e.g. 11/176 for 16-bit DN in 8-bit gray levels
 
 
 

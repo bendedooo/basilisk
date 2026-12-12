@@ -75,6 +75,8 @@ ImpactFlashDetection::ImpactFlashDetection()
     this->sigmaDilate = 1;               // local max of sigma over (2n+1)^2 px (moving edges)
     this->limbMargin = 4;                // reject candidates whose peak is this close to the limb
     this->discFraction = 0.05;           // disc = background > fraction * 99.5th percentile
+    this->inputChannel = -1;             // -1: colour -> gray (8-bit); 0, 1, 2: that channel, 8- or 16-bit
+    this->inputScale = 1.0;              // multiplies the input values (units of sigmaMin)
 
     this->warmupCounter = 0;
     this->backgroundFreezeUntilNanos = 0;
@@ -156,8 +158,14 @@ void ImpactFlashDetection::UpdateState(uint64_t CurrentSimNanos)
 
 
     // ------------------------------------------------------------
-    // 1. Decode input image
+    // 1.-3. Decode the input image into a floating-point gray image
     // ------------------------------------------------------------
+    // inputChannel < 0 (default): 8-bit colour image converted to gray,
+    // exactly as before. inputChannel = 0, 1, 2: that channel (B, G, R) of
+    // an 8- or 16-bit image, unchanged (e.g. one band of the camera's
+    // 16-bit bandImageOutMsg). inputScale then multiplies the values, so
+    // that sigmaMin and the learned noise stay in the same units for
+    // every input (e.g. 11/176 to express 16-bit DN as 8-bit gray levels).
 
     std::vector<unsigned char> encoded(
         static_cast<unsigned char*>(input.imagePointer),
@@ -165,51 +173,83 @@ void ImpactFlashDetection::UpdateState(uint64_t CurrentSimNanos)
             + input.imageBufferLength
     );
 
-    cv::Mat frame = cv::imdecode(encoded, cv::IMREAD_COLOR);
-
-    if (frame.empty()) {
-        bskLogger.bskLog(
-            BSK_WARNING,
-            "ImpactFlashDetection: unable to decode input image."
-        );
-
-        this->opnavCirclesOutMsg.write(
-            &output, this->moduleID, CurrentSimNanos
-        );
-        return;
-    }
-
-
-    // ------------------------------------------------------------
-    // 2. Convert image to grayscale
-    // ------------------------------------------------------------
-
-    cv::Mat gray;
-
-    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
-
-    if (this->blurSize > 1) {
-
-        int kernel = this->blurSize % 2 == 0
-            ? this->blurSize + 1
-            : this->blurSize;
-
-        cv::GaussianBlur(
-            gray,
-            gray,
-            cv::Size(kernel, kernel),
-            0.0
-        );
-    }
-
-
-    // ------------------------------------------------------------
-    // 3. Convert grayscale image to floating point
-    // ------------------------------------------------------------
+    int kernel = this->blurSize % 2 == 0
+        ? this->blurSize + 1
+        : this->blurSize;
 
     cv::Mat grayFloat;
 
-    gray.convertTo(grayFloat, CV_32F);
+    if (this->inputChannel < 0) {
+
+        cv::Mat frame = cv::imdecode(encoded, cv::IMREAD_COLOR);
+
+        if (frame.empty()) {
+            bskLogger.bskLog(
+                BSK_WARNING,
+                "ImpactFlashDetection: unable to decode input image."
+            );
+
+            this->opnavCirclesOutMsg.write(
+                &output, this->moduleID, CurrentSimNanos
+            );
+            return;
+        }
+
+        cv::Mat gray;
+
+        cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+
+        if (this->blurSize > 1) {
+            cv::GaussianBlur(
+                gray,
+                gray,
+                cv::Size(kernel, kernel),
+                0.0
+            );
+        }
+
+        gray.convertTo(grayFloat, CV_32F);
+
+    } else {
+
+        cv::Mat frame = cv::imdecode(encoded, cv::IMREAD_UNCHANGED);
+
+        if (frame.empty() || this->inputChannel >= frame.channels()) {
+            bskLogger.bskLog(
+                BSK_WARNING,
+                "ImpactFlashDetection: unable to decode input image, "
+                "or inputChannel is not in the image."
+            );
+
+            this->opnavCirclesOutMsg.write(
+                &output, this->moduleID, CurrentSimNanos
+            );
+            return;
+        }
+
+        cv::Mat channel;
+
+        if (frame.channels() == 1) {
+            channel = frame;
+        } else {
+            cv::extractChannel(frame, channel, this->inputChannel);
+        }
+
+        channel.convertTo(grayFloat, CV_32F);
+
+        if (this->blurSize > 1) {
+            cv::GaussianBlur(
+                grayFloat,
+                grayFloat,
+                cv::Size(kernel, kernel),
+                0.0
+            );
+        }
+    }
+
+    if (this->inputScale != 1.0) {
+        grayFloat *= this->inputScale;
+    }
 
 
     // ------------------------------------------------------------

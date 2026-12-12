@@ -448,3 +448,69 @@ def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbos
     inj.moonStateInMsg.subscribeTo(dyn.gravFactory.spiceObject.planetStateOutMsgs[dyn.moon])
     SimBase.AddModelToTask(dyn.taskCamera, inj, priority)     # runs before the camera (99)
     return inj
+
+
+# ---------------------------------------------------------------------------
+# Part 4. One impactFlashDetection per band, reading the 16-bit band image
+# ---------------------------------------------------------------------------
+
+BAND_DETECTOR_CSV = "impact_flash_{band}16.csv"    # impact_flash_VIS16.csv, ..._NIR16.csv, ..._J16.csv
+
+# Settings copied from the scenario's own 8-bit detector, so that every detector
+# runs with the same algorithm and thresholds and only the input differs.
+_DETECTOR_SETTINGS = ("backgroundAlpha", "noiseBeta", "thresholdSigma", "highThresholdRatio",
+                      "lowThresholdRatio", "warmupFrames", "minimumArea", "maximumArea",
+                      "blurSize", "noiseSF", "kHigh", "kLow", "sigmaMin", "varianceWindow",
+                      "sigmaDilate", "limbMargin", "discFraction", "minFlashFrames")
+
+
+def add_band_detectors(SimBase, fsw, dyn, reference=None, task="flashDetectionTask", priority=13):
+    r"""Add three impactFlashDetection modules, one per band, on the camera's
+    16-bit bandImageOutMsg (channel 0 = VIS, 1 = NIR, 2 = J).
+
+    Each copies the settings of the scenario's 8-bit detector (`reference`,
+    default fsw.impactFlashDetection) and reads its band with
+        inputChannel = band index
+        inputScale   = bandGainElectronsPerDN / electronsPerDN   (11 / 176)
+    so the image is in the same units as the 8-bit image (gray levels of
+    176 e-) and sigmaMin, kHigh and kLow mean the same thing; only the 8-bit
+    rounding is gone. Returns {band name: (detector, recorder)}; write their
+    results with write_band_detector_csvs().
+    """
+    from Basilisk.fswAlgorithms import impactFlashDetection
+    ref = reference if reference is not None else fsw.impactFlashDetection
+    cam = dyn.cameraMod
+    out = {}
+    for i, band in enumerate(STUDY_BANDS):
+        det = impactFlashDetection.ImpactFlashDetection()
+        det.ModelTag = f"impactFlashDetection{band.name}16"
+        for name in _DETECTOR_SETTINGS:
+            setattr(det, name, getattr(ref, name))
+        det.inputChannel = i
+        det.inputScale = float(cam.bandGainElectronsPerDN[i]) / float(cam.electronsPerDN)
+        det.imageInMsg.subscribeTo(cam.bandImageOutMsg)
+        SimBase.AddModelToTask(task, det, priority)
+        rec = det.opnavCirclesOutMsg.recorder()
+        SimBase.AddModelToTask(task, rec, 1)
+        out[band.name] = (det, rec)
+    return out
+
+
+def write_band_detector_csvs(band_detectors, folder="."):
+    r"""Write one CSV per band detector, in the same format as the scenario's
+    impact_flash_new.csv (time_s,valid,x,y,radius), so run_flash_cases.py
+    scores them the same way. Returns the file names."""
+    import os
+    names = []
+    for band, (_, rec) in band_detectors.items():
+        times = np.asarray(rec.times()) / 1e9
+        valid = np.asarray(rec.valid)
+        centers = np.asarray(rec.circlesCenters)
+        radii = np.asarray(rec.circlesRadii)
+        name = BAND_DETECTOR_CSV.format(band=band)
+        np.savetxt(os.path.join(folder, name),
+                   np.column_stack((times, valid, centers[:, 0], centers[:, 1], radii[:, 0])),
+                   delimiter=",", header="time_s,valid,x,y,radius", comments="")
+        print(f"{name}: {len(valid)} frames, {np.count_nonzero(valid)} valid detections")
+        names.append(name)
+    return names

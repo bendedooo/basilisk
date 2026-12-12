@@ -163,3 +163,58 @@ def test_frame_injection_matches_parts_1_and_2():
     assert on["electrons"][0] == pytest.approx(E_vis) and E_vis > 0
     late = lbf.frame_injection(flash, onset, lat, lon, onset + 2.0, texp, *args)
     assert not late["active"]
+
+
+# ---- Part 4: one detector per band ----------------------------------------
+
+def test_add_band_detectors_copies_settings_and_sets_inputs(monkeypatch, tmp_path):
+    """Each band detector copies the 8-bit detector's settings, reads its own
+    channel of bandImageOutMsg, uses inputScale = 11/176, and its results are
+    written in the impact_flash_new.csv format."""
+    import sys, types
+    from lif_band_flash import add_band_detectors, write_band_detector_csvs, _DETECTOR_SETTINGS
+
+    class Rec:
+        def times(self): return [1e9, 2e9]
+        valid = [0, 1]
+        circlesCenters = [[0.0] * 20, [10.0, 20.0] + [0.0] * 18]
+        circlesRadii = [[0.0] * 10, [1.5] + [0.0] * 9]
+
+    class Msg:
+        def __init__(self): self.sub = None
+        def subscribeTo(self, m): self.sub = m
+        def recorder(self): return Rec()
+
+    class Det:
+        def __init__(self):
+            self.imageInMsg = Msg(); self.opnavCirclesOutMsg = Msg()
+
+    fake = types.ModuleType("impactFlashDetection"); fake.ImpactFlashDetection = Det
+    pkg = types.ModuleType("Basilisk.fswAlgorithms"); pkg.impactFlashDetection = fake
+    monkeypatch.setitem(sys.modules, "Basilisk.fswAlgorithms", pkg)
+    monkeypatch.setitem(sys.modules, "Basilisk.fswAlgorithms.impactFlashDetection", fake)
+    if "Basilisk" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "Basilisk", types.ModuleType("Basilisk"))
+    monkeypatch.setattr(sys.modules["Basilisk"], "fswAlgorithms", pkg, raising=False)
+
+    ref = types.SimpleNamespace(**{n: k + 0.5 for k, n in enumerate(_DETECTOR_SETTINGS)})
+    cam = types.SimpleNamespace(bandImageOutMsg="BANDMSG", electronsPerDN=176.0,
+                                bandGainElectronsPerDN=[11.0, 11.0, 11.0])
+    added = []
+    sim = types.SimpleNamespace(AddModelToTask=lambda task, m, p: added.append((task, p)))
+    dets = add_band_detectors(sim, types.SimpleNamespace(impactFlashDetection=ref),
+                              types.SimpleNamespace(cameraMod=cam))
+    assert list(dets) == ["VIS", "NIR", "J"]
+    for i, (det, _) in enumerate(dets.values()):
+        assert det.inputChannel == i
+        assert det.inputScale == pytest.approx(11.0 / 176.0)
+        assert det.imageInMsg.sub == "BANDMSG"
+        for n in _DETECTOR_SETTINGS:
+            assert getattr(det, n) == getattr(ref, n)
+    assert added.count(("flashDetectionTask", 13)) == 3
+    names = write_band_detector_csvs(dets, folder=str(tmp_path))
+    assert names == ["impact_flash_VIS16.csv", "impact_flash_NIR16.csv", "impact_flash_J16.csv"]
+    lines = (tmp_path / "impact_flash_J16.csv").read_text().splitlines()
+    assert lines[0] == "time_s,valid,x,y,radius" and len(lines) == 3
+    row = [float(x) for x in lines[2].split(",")]
+    assert row == [2.0, 1.0, 10.0, 20.0, 1.5]

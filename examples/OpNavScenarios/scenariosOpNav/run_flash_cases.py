@@ -230,7 +230,7 @@ def collect_outputs(caseDir, tRunStart, flash):
             shutil.copy2(f, frameDir)
 
 
-DETECTOR_CSVS = ["impact_flash_new.csv", "impact_flash_baseline.csv"]
+DETECTOR_CSVS = ["impact_flash_new.csv", "impact_flash_baseline.csv", "impact_flash_VIS16.csv", "impact_flash_NIR16.csv", "impact_flash_J16.csv"]
 GEOLOC_CSV = "impact_flash_locations.csv"
 
 

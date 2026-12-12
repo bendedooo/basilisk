@@ -253,6 +253,7 @@ class scenario_OpNav(BSKScenario):
         # in each band by lif_band_flash.FlashInjector, which runs just before the camera.
         # Brightness: peakMagI in the flash config, else BAND_PEAK_MAG_I (default 9).
         self.flashInj = None
+        self.bandDets = {}
         if os.environ.get("BAND_MODE") == "1":
             import json
             from lif_band_flash import setup_band_camera
@@ -261,6 +262,9 @@ class scenario_OpNav(BSKScenario):
             flash_cfg.setdefault("peakMagI", float(os.environ.get("BAND_PEAK_MAG_I", 9.0)))
             flash_cfg.setdefault("T0", 3000.0)
             self.flashInj = setup_band_camera(self.masterSim, DynModel, flash_cfg, verbose=True)
+            # one impactFlashDetection per band on the 16-bit band image (same settings as the 8-bit one)
+            from lif_band_flash import add_band_detectors
+            self.bandDets = add_band_detectors(self.masterSim, FswModel, DynModel)
             print(f"BAND_MODE: flash injected in VIS/NIR/J, peak m_I = {flash_cfg['peakMagI']}, "
                   f"T0 = {flash_cfg['T0']} K")
 
@@ -290,6 +294,9 @@ class scenario_OpNav(BSKScenario):
                     w.writeheader()
                     w.writerows(rows)
             print(f"BAND_MODE: flash injected in {len(rows)} frames, saved to impact_flash_injected.csv")
+        if getattr(self, 'bandDets', None):
+            from lif_band_flash import write_band_detector_csvs
+            write_band_detector_csvs(self.bandDets)
 
         ## Attitude
         sigma_BN = simHelpers.addTimeColumn(self.scRec.times(), self.scRec.sigma_BN)
