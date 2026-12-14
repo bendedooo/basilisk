@@ -409,7 +409,7 @@ class FlashInjector(_SysModel):
             cam.flashU, cam.flashV = inj["u"], inj["v"]
             cam.flashElectrons = inj["electrons"]
             row = dict(time_s=CurrentSimNanos * 1e-9, u_px=inj["u"], v_px=inj["v"],
-                       range_km=inj["range_km"],
+                       range_km=inj["range_km"], T0_K=self.T0_K, dm100_mag=self.dm100_mag,
                        **{f"E_{b.name}": e for b, e in zip(STUDY_BANDS, inj["electrons"])})
             self.rows.append(row)
             if self.verbose:
@@ -450,6 +450,36 @@ def apply_band_overrides(cam, flash_cfg=None, env=None, verbose=False):
     return out
 
 
+T0_RANGE_LIAKOS2024 = (2000.0, 4500.0)   # 85 % of NELIOTA peak temperatures (Liakos et al. 2024)
+
+
+def draw_T0(flash_cfg, env=None):
+    r"""Peak temperature T0 [K] for one flash, and where it came from.
+
+    If BAND_T0_RANGE is set ("2000,4500"), T0 is drawn uniformly in that range,
+    with a random generator seeded from the case's noiseSeed (else its start time),
+    so the same case always gets the same T0. A draw whose T0 cannot give the
+    case's NELIOTA fade dm100Mag is drawn again (up to 100 times). Otherwise the
+    config's T0 is used (default 3000 K). Returns (T0, source text)."""
+    import os
+    env = os.environ if env is None else env
+    rng_text = env.get("BAND_T0_RANGE", "")
+    if not rng_text:
+        return float(flash_cfg.get("T0", 3000.0)), "fixed"
+    lo, hi = (float(x) for x in rng_text.replace(" ", "").split(","))
+    seed = int(flash_cfg.get("noiseSeed", round(float(flash_cfg.get("startTime", 0.0)) * 1000)))
+    rng = np.random.default_rng([seed, 1729])
+    dm100 = float(flash_cfg.get("dm100Mag", 3.16))
+    for _ in range(100):
+        T0 = float(rng.uniform(lo, hi))
+        try:
+            diameter_for_dm100(T0, dm100)
+            return T0, f"uniform {lo:.0f}-{hi:.0f} K"
+        except ValueError:
+            continue
+    raise ValueError(f"no T0 in {lo}-{hi} K gives dm100 = {dm100} mag")
+
+
 def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbose=False):
     r"""Switch the scenario's camera to bandMode and add a FlashInjector for one flash.
 
@@ -473,7 +503,10 @@ def setup_band_camera(SimBase, dyn, flash_cfg, camera=None, priority=100, verbos
     inj.lat_deg = (float(flash_cfg["centerV"]) - 0.5) * 180.0      # same as run_flash_cases.uv_to_latlon
     inj.lon_deg = (float(flash_cfg["centerU"]) - 0.5) * 360.0
     inj.rise_s = float(flash_cfg.get("riseTime", 0.01))
-    inj.T0_K = float(flash_cfg.get("T0", 3000.0))
+    inj.T0_K, t0_source = draw_T0(flash_cfg)
+    flash_cfg["T0"] = inj.T0_K            # so the scenario's printout shows the T0 used
+    if verbose:
+        print(f"BAND_MODE: T0 = {inj.T0_K:.0f} K ({t0_source}), dm100 = {float(flash_cfg.get('dm100Mag', 3.16)):.2f} mag")
     inj.dm100_mag = float(flash_cfg.get("dm100Mag", 3.16))
     inj.peak_mag_I = flash_cfg.get("peakMagI")
     inj.area_m2 = flash_cfg.get("areaM2")

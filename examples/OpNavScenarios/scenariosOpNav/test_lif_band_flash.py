@@ -240,3 +240,18 @@ def test_band_overrides_qe_and_read_noise():
     finally:
         for b, q in zip(STUDY_BANDS, saved):
             b.qe = q
+
+
+def test_draw_T0_fixed_and_sampled():
+    """Without BAND_T0_RANGE the config's T0 is used; with it, T0 is drawn in the
+    range, the same for the same case, different between cases, and gives the fade."""
+    from lif_band_flash import draw_T0, diameter_for_dm100
+    assert draw_T0({"T0": 3200.0}, env={}) == (3200.0, "fixed")
+    assert draw_T0({}, env={})[0] == 3000.0
+    env = {"BAND_T0_RANGE": "2000,4500"}
+    vals = [draw_T0({"noiseSeed": 4800000 + i, "dm100Mag": 4.11}, env=env)[0] for i in range(20)]
+    assert all(2000.0 <= v <= 4500.0 for v in vals)
+    assert len(set(round(v, 6) for v in vals)) == 20
+    assert draw_T0({"noiseSeed": 4800003, "dm100Mag": 4.11}, env=env)[0] == vals[3]
+    for v in vals[:5]:
+        diameter_for_dm100(v, 4.11)       # must not raise
