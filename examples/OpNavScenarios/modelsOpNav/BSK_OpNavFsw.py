@@ -599,7 +599,7 @@ class BSKFswModels():
 
         # Tuned per frame at 10 fps; rescaled so they keep the same length in seconds
         n = 0.1 / self.cameraRate
-        self.impactFlashDetection.backgroundAlpha = 1.0 - (1.0 - 0.35) ** (1.0 / n)
+        self.impactFlashDetection.backgroundAlpha = 0.35   # per frame, as in FDS (30 fps)
         self.impactFlashDetection.noiseBeta = 1.0 - (1.0 - 0.05) ** (1.0 / n)
         self.impactFlashDetection.thresholdSigma = 5.0
         self.impactFlashDetection.highThresholdRatio = 1.0
