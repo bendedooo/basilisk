@@ -242,6 +242,31 @@ def test_band_overrides_qe_and_read_noise():
             b.qe = q
 
 
+def test_band_overrides_vis_range_background_stray():
+    """BAND_VIS_RANGE moves the VIS edges (more flash electrons for a wider band);
+    BAND_BG_SCALE and BAND_STRAY set the camera's background scale and stray light."""
+    import types
+    from lif_band_flash import apply_band_overrides, STUDY_BANDS, photon_exitance_band
+    vis = STUDY_BANDS[0]
+    saved = (vis.lo_nm, vis.hi_nm)
+    try:
+        before = photon_exitance_band(3000.0, vis)
+        cam = types.SimpleNamespace(bandBackgroundScale=[1, 1, 1], bandDarkElectrons=[300, 300, 300])
+        out = apply_band_overrides(cam, {}, env={"BAND_VIS_RANGE": "400,800",
+                                                 "BAND_BG_SCALE": "2.4,1,1",
+                                                 "BAND_STRAY": "720,300,300"})
+        assert (vis.lo_nm, vis.hi_nm) == (400.0, 800.0)
+        assert cam.bandBackgroundScale == [2.4, 1.0, 1.0]
+        assert cam.bandDarkElectrons == [720.0, 300.0, 300.0]
+        assert out["vis_range_nm"] == [400.0, 800.0]
+        ratio = photon_exitance_band(3000.0, vis) / before
+        assert 1.4 < ratio < 1.7          # ~1.54 at 3000 K
+        with pytest.raises(ValueError):
+            apply_band_overrides(cam, {}, env={"BAND_VIS_RANGE": "800,400"})
+    finally:
+        vis.lo_nm, vis.hi_nm = saved
+
+
 def test_draw_T0_fixed_and_sampled():
     """Without BAND_T0_RANGE the config's T0 is used; with it, T0 is drawn in the
     range, the same for the same case, different between cases, and gives the fade."""

@@ -429,6 +429,9 @@ def apply_band_overrides(cam, flash_cfg=None, env=None, verbose=False):
     r"""Per-run band settings, from the flash config or the environment:
         bandQE / BAND_QE                  QE of VIS, NIR, J, e.g. "0.8" or "0.8,0.4,0.8"
         bandReadNoise / BAND_READ_NOISE   read noise [e-] of VIS, NIR, J, e.g. "7"
+        bandVisRange / BAND_VIS_RANGE     VIS band edges [nm], e.g. "400,800" (default 650,800)
+        bandBackgroundScale / BAND_BG_SCALE  Moon background per band vs the render, e.g. "2.4,1,1"
+        bandStray / BAND_STRAY            dark + stray light [e-/pixel/frame], e.g. "720,300,300"
     One value applies to all three bands. QE changes the flash electrons only
     (the background is the same Vizard image in every band). Returns what was set."""
     import os
@@ -445,6 +448,23 @@ def apply_band_overrides(cam, flash_cfg=None, env=None, verbose=False):
         vals = _three(rn, "BAND_READ_NOISE")
         cam.bandReadNoiseElectrons = vals
         out["read_noise"] = vals
+    vr = cfg.get("bandVisRange", env.get("BAND_VIS_RANGE"))
+    if vr not in (None, ""):
+        lo, hi = (float(x) for x in str(vr).split(","))
+        if not 0 < lo < hi:
+            raise ValueError(f"BAND_VIS_RANGE must be 'lo,hi' in nm, got {vr!r}")
+        STUDY_BANDS[0].lo_nm, STUDY_BANDS[0].hi_nm = lo, hi
+        out["vis_range_nm"] = [lo, hi]
+    bg = cfg.get("bandBackgroundScale", env.get("BAND_BG_SCALE"))
+    if bg not in (None, ""):
+        vals = _three(bg, "BAND_BG_SCALE")
+        cam.bandBackgroundScale = vals
+        out["background_scale"] = vals
+    st = cfg.get("bandStray", env.get("BAND_STRAY"))
+    if st not in (None, ""):
+        vals = _three(st, "BAND_STRAY")
+        cam.bandDarkElectrons = vals
+        out["stray_electrons"] = vals
     if verbose and out:
         print("BAND_MODE overrides:", out)
     return out
